@@ -1,5 +1,9 @@
 # Changelog
 
+## v0.2.1
+
+- Menu works with a controller (hold L3+R3 to open; VIper framework aa18256e).
+
 ## v0.2.0
 
 - **Fix: captives stay in the car.** A kidnapped NPC no longer jumps out and gets teleported
