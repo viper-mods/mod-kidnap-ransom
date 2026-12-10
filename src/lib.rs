@@ -41,7 +41,7 @@ mod hotkeys;
 #[cfg(not(test))]
 viper::register!(register);
 
-const MOD_VERSION: &str = "0.1.1";
+const MOD_VERSION: &str = "0.1.2";
 
 // Default `[keys]` seeded into `mods/viper_kidnap_ransom.toml`.
 // Default hotkeys: plain digit-row keys (see `hotkeys`). Were Alt+T / Alt+B before 0.1.1.
