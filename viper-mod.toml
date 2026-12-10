@@ -2,6 +2,6 @@
 id = "kidnap-ransom"
 dll = "viper_kidnap_ransom.dll"
 name = "Kidnap & Ransom"
-description = "Threaten and kidnap NPCs (Alt+T) or run Backseat Ambush carjackings (Alt+B) in GTA VI. Features armed/LEO resistance, crowd witness heat, Wealthy VIP / Cartel / Civilian archetypes with jewelry & drug bag loot, safehouse holding with growing ransom vs escalating police search heat, and dynamic ransom handoffs with peaceful exchanges or double-cross ambushes."
+description = "Threaten and kidnap NPCs (5) or run Backseat Ambush carjackings (6) in GTA VI. Features armed/LEO resistance, crowd witness heat, Wealthy VIP / Cartel / Civilian archetypes with jewelry & drug bag loot, safehouse holding with growing ransom vs escalating police search heat, and dynamic ransom handoffs with peaceful exchanges or double-cross ambushes."
 license = "GPL-3.0-or-later"
 abi = 2

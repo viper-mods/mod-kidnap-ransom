@@ -1,6 +1,6 @@
 # Kidnap & Ransom
 
-Threaten and kidnap NPCs (Alt+T) or run Backseat Ambush carjackings (Alt+B) in GTA VI. Features armed/LEO resistance, crowd witness heat, Wealthy VIP / Cartel / Civilian archetypes with jewelry & drug bag loot, safehouse holding with growing ransom vs escalating police search heat, and dynamic ransom handoffs with peaceful exchanges or double-cross ambushes.
+Threaten and kidnap NPCs (5) or run Backseat Ambush carjackings (6) in GTA VI. Features armed/LEO resistance, crowd witness heat, Wealthy VIP / Cartel / Civilian archetypes with jewelry & drug bag loot, safehouse holding with growing ransom vs escalating police search heat, and dynamic ransom handoffs with peaceful exchanges or double-cross ambushes.
 
 A [VIper](https://github.com/viper-community/viper) mod for GTA VI. Install it from the mod store
 in the VIper launcher.

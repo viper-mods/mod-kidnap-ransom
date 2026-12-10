@@ -7,8 +7,8 @@
 //!
 //! ## Default Hotkeys (rebindable in VIper Launcher -> Key Bindings or `mods/viper_kidnap_ransom.toml`)
 //! - **Mod Menu (`menu`)**: auto-assigned a free `F5`–`F12` key via `m.mod_menu(...)`
-//! - **`kidnap_npc`**: `Alt+T` (auto-seeded into `mods/viper_kidnap_ransom.toml` `[keys]`)
-//! - **`backseat_ambush`**: `Alt+B` (auto-seeded into `mods/viper_kidnap_ransom.toml` `[keys]`)
+//! - **`kidnap_npc`**: `5` (auto-seeded into `mods/viper_kidnap_ransom.toml` `[keys]`)
+//! - **`backseat_ambush`**: `6` (auto-seeded into `mods/viper_kidnap_ransom.toml` `[keys]`)
 
 #![cfg_attr(not(test), no_std)]
 #![cfg_attr(test, allow(dead_code))]
@@ -36,14 +36,17 @@ use viper_rt::engine;
 #[cfg(not(test))]
 use viper_rt::sys;
 
+mod hotkeys;
+
 #[cfg(not(test))]
 viper::register!(register);
 
-const MOD_VERSION: &str = "0.1.0";
+const MOD_VERSION: &str = "0.1.1";
 
 // Default `[keys]` seeded into `mods/viper_kidnap_ransom.toml`.
-const DEFAULT_KEY_KIDNAP_NPC: &str = "Alt+T";
-const DEFAULT_KEY_BACKSEAT_AMBUSH: &str = "Alt+B";
+// Default hotkeys: plain digit-row keys (see `hotkeys`). Were Alt+T / Alt+B before 0.1.1.
+const DEFAULT_KEY_KIDNAP_NPC: &str = "5";
+const DEFAULT_KEY_BACKSEAT_AMBUSH: &str = "6";
 
 // Store keys (`g.store()`).
 const KEY_CROWD_WITNESS_HEAT: &str = "kidnap_ransom.crowd_witness_heat";
@@ -486,7 +489,7 @@ fn evaluate_handoff_outcome(
     }
 }
 
-/// Seeds missing `[keys]` entries (`kidnap_npc = "Alt+T"`, `backseat_ambush = "Alt+B"`)
+/// Seeds missing `[keys]` entries (`kidnap_npc = "5"`, `backseat_ambush = "6"`)
 /// into `mods/viper_kidnap_ransom.toml`. Never overwrites existing user bindings or `[mod]` settings.
 fn seed_missing_keybindings_toml(existing: &str) -> Option<String> {
     let (mut cfg, _) = Config::parse(existing);
@@ -622,6 +625,8 @@ enum HandoffPhase {
 
 #[derive(Default)]
 struct ModState {
+    /// The hotkeys as the player reads them: kidnap, backseat ambush ("" before register).
+    keys: (String, String),
     config: KidnapConfig,
     captive: Option<ActiveCaptive>,
     backseat: Option<BackseatPhase>,
@@ -1072,7 +1077,7 @@ fn action_kidnap_npc(g: &Game<'_>, state: &Rc<RefCell<ModState>>) -> Result<()> 
     Ok(())
 }
 
-/// Backseat Ambush (`Alt+B`): slip into a parked car's rear seat, wait for/lure a driver,
+/// Backseat Ambush (`backseat_ambush`): slip into a parked car's rear seat, wait for/lure a driver,
 /// and hold them at gunpoint to drive to your map waypoint.
 fn action_backseat_ambush(g: &Game<'_>, state: &Rc<RefCell<ModState>>) -> Result<()> {
     let me = g.player()?;
@@ -1715,10 +1720,8 @@ fn tick_backseat(
                 let _ = drv.clear_tasks();
                 let mut st = state.borrow_mut();
                 st.backseat = None;
-                let _ = g.subtitle(
-                    "Arrived at waypoint! Exit or press Alt+T to kidnap the driver.",
-                    4500,
-                );
+                let msg = format!("Arrived at waypoint! Exit or press {} to kidnap the driver.", st.keys.0);
+                let _ = g.subtitle(&msg, 4500);
                 return;
             }
 
@@ -2048,8 +2051,8 @@ impl KidnapMenu {
 
         vec![
             Row::action(status_label),
-            Row::action("Threaten & Kidnap Nearby NPC (Alt+T)"),
-            Row::action("Backseat Ambush (Alt+B)"),
+            Row::action(format!("Threaten & Kidnap Nearby NPC ({})", st.keys.0)),
+            Row::action(format!("Backseat Ambush ({})", st.keys.1)),
             Row::action("Demand Ransom (Start Handoff)"),
             Row::action(hold_label),
             Row::action("Accept Begging / Release Captive"),
@@ -2142,16 +2145,25 @@ fn register(m: &mut Mod) {
 
     m.mod_menu(KidnapMenu::new(Rc::clone(&state)));
 
+    // The one-time move off the old Alt+T / Alt+B defaults runs before the keys are bound, so a
+    // moved key works from this start on.
+    let keys = hotkeys::load_and_migrate();
+    {
+        let label = |a: &str, d: &str| hotkeys::key_label(hotkeys::key_now(m, keys.as_ref(), a), d);
+        state.borrow_mut().keys =
+            (label("kidnap_npc", DEFAULT_KEY_KIDNAP_NPC), label("backseat_ambush", DEFAULT_KEY_BACKSEAT_AMBUSH));
+    }
+
     {
         let st = Rc::clone(&state);
-        m.action("kidnap_npc", Chord::new(Key::T).alt(), move |g| {
+        hotkeys::action_now(m, keys.as_ref(), "kidnap_npc", Chord::new(Key::D5), move |g| {
             action_kidnap_npc(g, &st)
         });
     }
 
     {
         let st = Rc::clone(&state);
-        m.action("backseat_ambush", Chord::new(Key::B).alt(), move |g| {
+        hotkeys::action_now(m, keys.as_ref(), "backseat_ambush", Chord::new(Key::D6), move |g| {
             action_backseat_ambush(g, &st)
         });
     }
