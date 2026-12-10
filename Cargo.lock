@@ -18,7 +18,7 @@ dependencies = [
 
 [[package]]
 name = "viper-kidnap-ransom"
-version = "0.1.2"
+version = "0.2.0"
 dependencies = [
  "viper",
  "viper-rt",

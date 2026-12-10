@@ -1,6 +1,6 @@
-//! Kidnap & Ransom (`viper_kidnap_ransom` v0.1.0) for GTA VI (VIper).
+//! Kidnap & Ransom (`viper_kidnap_ransom`) for GTA VI (VIper).
 //!
-//! Threaten nearby NPCs into your car, pull off backseat carjacking ambushes,
+//! Grab NPCs at gunpoint and shove them into a car, pull off backseat carjacking ambushes,
 //! hold captives at your safehouse for a growing ransom while police heat builds,
 //! and run dynamic ransom handoffs with jewelry/drug bag bonuses and bodyguard
 //! or cartel ambushes.
@@ -25,7 +25,7 @@ use core::cell::RefCell;
 use viper::menu::{Event, Menu, MenuHandler, Page, Row};
 use viper::query::Hits;
 use viper::{
-    Blip, BlipType, DrivingStyle, Error, Flow, Gait, Game, Model, Ped, RelationshipGroup, Result,
+    Blip, BlipType, DrivingStyle, Flow, Gait, Game, Model, Ped, RelationshipGroup, Result,
     ScriptHandle, Seat, TaskId, Vec3, Weapon,
 };
 #[cfg(not(test))]
@@ -41,7 +41,7 @@ mod hotkeys;
 #[cfg(not(test))]
 viper::register!(register);
 
-const MOD_VERSION: &str = "0.1.2";
+const MOD_VERSION: &str = "0.2.0";
 
 // Default `[keys]` seeded into `mods/viper_kidnap_ransom.toml`.
 // Default hotkeys: plain digit-row keys (see `hotkeys`). Were Alt+T / Alt+B before 0.1.1.
@@ -65,13 +65,37 @@ const ROW_CROWD_HEAT: usize = 6;
 const ROW_AMBUSH_RISK: usize = 7;
 
 // Gameplay radii & timing constants.
-const KIDNAP_RANGE_M: f32 = 6.0;
+/// How close a target must be to grab them.
+const GRAB_RANGE_M: f32 = 2.5;
+/// How far in front of the player a grabbed captive is held.
+const GRAB_HOLD_OFFSET_M: f32 = 0.7;
+const GRAB_SNAP_DIST_M: f32 = 2.8;
+const GRAB_LERP: f32 = 0.55;
+/// The grab hold runs every frame (about); the captive's own tasks are cleared this often.
+const GRAB_TICK_MS: u64 = 16;
+const GRAB_TASK_REFRESH_MS: u64 = 600;
+/// How close a car must be to shove the grabbed captive in.
+const SHOVE_CAR_RANGE_M: f32 = 6.0;
+/// How close the captive must be to hold them at a safehouse.
+const SAFEHOUSE_REACH_M: f32 = 8.0;
+/// A seated captive out of the car this close to the player on foot came out with them.
+const FOLLOW_OUT_RANGE_M: f32 = 8.0;
+/// A captive on the run is lost this far away, or after this long.
+const ESCAPE_LOST_DIST_M: f32 = 120.0;
+const ESCAPE_LOST_MS: u64 = 90_000;
 const VEHICLE_SEARCH_RANGE_M: f32 = 16.0;
 const WITNESS_RADIUS_M: f32 = 25.0;
 const CROWD_WANTED_THRESHOLD: usize = 3;
 const BACKSEAT_CAR_RANGE_M: f32 = 8.0;
 const BACKSEAT_DRIVER_LURE_RANGE_M: f32 = 35.0;
 const BACKSEAT_LURE_DELAY_MS: u64 = 4_000;
+/// A lured owner who hasn't got in after this long takes the wheel at once.
+const BACKSEAT_LURE_TIMEOUT_MS: u64 = 20_000;
+/// Long drives go in legs this long; the next one is ordered this close to the end of one.
+const DRIVE_LEG_M: f32 = 150.0;
+const DRIVE_LEG_REORDER_M: f32 = 60.0;
+/// A held driver standing still this long gets the order again.
+const DRIVE_STALL_MS: u64 = 12_000;
 const BACKSEAT_ARRIVAL_RADIUS_M: f32 = 18.0;
 const BACKSEAT_DRIVE_SPEED_MPS: f32 = 22.0;
 
@@ -460,6 +484,7 @@ enum HandoffOutcome {
 }
 
 impl HandoffOutcome {
+    #[cfg(test)]
     fn is_ambush(self) -> bool {
         !matches!(self, Self::PeacefulExchange)
     }
@@ -559,12 +584,12 @@ fn ensure_launcher_keybindings_seeded() {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum CaptiveMode {
-    /// Captive is complying and either entering/riding in a vehicle or following on foot.
-    InTransit {
-        assigned_vehicle: Option<ScriptHandle>,
-        assigned_seat: Option<Seat>,
-        last_task_ms: u64,
-    },
+    /// Held at gunpoint in front of the player, walked to a car (kept in place every frame).
+    Grabbed { last_task_ms: u64 },
+    /// Sitting in a car seat. Nothing moves them: they stay until the player takes them out.
+    Seated { vehicle: ScriptHandle },
+    /// Got out and is running; the kidnap key next to them grabs them again.
+    Escaped { since_ms: u64 },
     /// Captive is secured at a safehouse/anchor spot; ransom grows & police heat rises.
     HeldAtSafehouse {
         anchor: Vec3,
@@ -572,7 +597,7 @@ enum CaptiveMode {
         last_warn_heat: u32,
         last_stars_triggered: u32,
     },
-    /// Captive died — retained so a double-cross ransom handoff can still be attempted!
+    /// Captive died or got away: a ransom handoff can still be attempted, as a double-cross.
     Dead,
 }
 
@@ -592,14 +617,18 @@ enum BackseatPhase {
         seat: Seat,
         started_ms: u64,
         lured_driver: Option<ScriptHandle>,
+        lured_ms: u64,
         spawned_driver: bool,
     },
     HoldingDriver {
         vehicle: ScriptHandle,
+        seat: Seat,
         driver: ScriptHandle,
         spawned_driver: bool,
         dest: Vec3,
+        leg_end: Vec3,
         last_drive_cmd_ms: u64,
+        arrived: bool,
     },
 }
 
@@ -632,6 +661,8 @@ struct ModState {
     backseat: Option<BackseatPhase>,
     handoff: Option<HandoffMission>,
     tick_task: Option<TaskId>,
+    /// The every-frame loop that keeps a grabbed captive in front of the player.
+    grab_task: Option<TaskId>,
     total_ransoms_collected: u32,
     total_earned: u64,
     last_player_pos: Vec3,
@@ -727,6 +758,74 @@ fn approx_cos(x: f32) -> f32 {
     approx_sin(x + core::f32::consts::FRAC_PI_2)
 }
 
+fn sqrt_approx(v: f32) -> f32 {
+    if v <= 0.0 {
+        return 0.0;
+    }
+    let mut x = if v > 1.0 { v * 0.5 } else { 1.0 };
+    for _ in 0..12 {
+        x = 0.5 * (x + v / x);
+    }
+    x
+}
+
+/// The point in front of a ped at `heading` (radians, GTA convention: 0 = north).
+fn ahead_of(pos: Vec3, heading: f32, dist: f32) -> Vec3 {
+    Vec3::new(pos.x - approx_sin(heading) * dist, pos.y + approx_cos(heading) * dist, pos.z)
+}
+
+/// The end of the next driving leg from `from` toward `dest`: `dest` itself when it is within
+/// `DRIVE_LEG_M` plus a little, else a point `DRIVE_LEG_M` along the straight line. (The game's
+/// drive task ignores far targets, so long trips are driven leg by leg.)
+fn next_leg_xy(from: Vec3, dest: Vec3) -> (f32, f32) {
+    let (dx, dy) = (dest.x - from.x, dest.y - from.y);
+    let d = sqrt_approx(dx * dx + dy * dy);
+    if d <= DRIVE_LEG_M + 20.0 || d <= 0.01 {
+        return (dest.x, dest.y);
+    }
+    (from.x + dx / d * DRIVE_LEG_M, from.y + dy / d * DRIVE_LEG_M)
+}
+
+/// Which passenger seat a captive goes into: a back seat (passenger 1 and up) first. The front
+/// passenger seat (0) only while someone sits at the wheel: with the wheel free, the game moves
+/// a front passenger over to it.
+fn pick_captive_seat(passenger_seats: u32, free: impl Fn(u8) -> bool, driver_taken: bool) -> Option<u8> {
+    let n = passenger_seats.min(14) as u8;
+    (1..n).find(|&i| free(i)).or_else(|| (n > 0 && driver_taken && free(0)).then_some(0))
+}
+
+/// A free back seat (passenger 1 and up) for the player's Backseat Ambush. Never the front
+/// passenger seat: the game moves a player there over to the wheel.
+fn pick_back_seat(passenger_seats: u32, free: impl Fn(u8) -> bool) -> Option<u8> {
+    (1..passenger_seats.min(14) as u8).find(|&i| free(i))
+}
+
+fn captive_seat(veh: &viper::Vehicle<'_>) -> Option<Seat> {
+    let seats = veh.passenger_seats().ok()?;
+    let driver_taken = veh.driver().ok().flatten().is_some();
+    pick_captive_seat(seats, |i| veh.is_seat_free(Seat::Passenger(i)).unwrap_or(false), driver_taken)
+        .map(Seat::Passenger)
+}
+
+fn back_seat(veh: &viper::Vehicle<'_>) -> Option<Seat> {
+    let seats = veh.passenger_seats().ok()?;
+    pick_back_seat(seats, |i| veh.is_seat_free(Seat::Passenger(i)).unwrap_or(false)).map(Seat::Passenger)
+}
+
+/// Whether `ped` sits in `seat` of `veh`.
+fn sits_in(veh: &viper::Vehicle<'_>, seat: Seat, ped: &Ped<'_>) -> bool {
+    veh.occupant(seat).ok().flatten().is_some_and(|p| p.address() == ped.address())
+}
+
+/// A captive (or a driver held at gunpoint) goes into the player's relationship group. Measured
+/// headless (2026-12-10): a civilian who was grabbed at gunpoint remembers it, and once in a car
+/// they bail out (threat-response, flee, exit) as soon as the player gets in or aims; the old
+/// version then warped them back in every 1.5 s. In the player's group they stay. The side effect
+/// (they may move over to a free wheel when the player gets out) is handled in `tick_captive`.
+fn calm_ped(ped: &Ped<'_>) {
+    let _ = ped.set_relationship_group(RelationshipGroup::PLAYER);
+}
+
 fn pick_guard_weapon(g: &Game<'_>, archetype: NpcArchetype, idx: usize) -> Option<Weapon> {
     let weapons = g.weapons();
     let preferred_group = match (archetype, idx % 2) {
@@ -769,31 +868,6 @@ fn pick_human_spawn_model(g: &Game<'_>, near: Vec3, idx: usize) -> Model {
     Model::from_hash(VERIFIED_HUMAN_FALLBACK_MODELS[idx % VERIFIED_HUMAN_FALLBACK_MODELS.len()])
 }
 
-fn find_free_passenger_seat(veh: &viper::Vehicle<'_>) -> Option<Seat> {
-    let seats = veh.passenger_seats().ok()?;
-    for i in 0..seats.min(14) as u8 {
-        let s = Seat::Passenger(i);
-        if veh.is_seat_free(s).unwrap_or(false) {
-            return Some(s);
-        }
-    }
-    None
-}
-
-fn find_rear_seat(veh: &viper::Vehicle<'_>) -> Option<Seat> {
-    let seats = veh.passenger_seats().ok()?;
-    // Prefer rear seats (Passenger(1) = rear-left, Passenger(2) = rear-right) before front passenger.
-    for idx in [1u8, 2u8, 0u8] {
-        if (idx as u32) < seats {
-            let s = Seat::Passenger(idx);
-            if veh.is_seat_free(s).unwrap_or(false) {
-                return Some(s);
-            }
-        }
-    }
-    None
-}
-
 // -------------------------------------------------------------------------------------------------
 // Store Persistence
 // -------------------------------------------------------------------------------------------------
@@ -826,6 +900,30 @@ fn clear_captive_blips(g: &Game<'_>, cap: &mut ActiveCaptive) {
     }
     if let Some(b) = cap.safehouse_blip.take() {
         let _ = g.remove_blip(b);
+    }
+}
+
+/// Lets a captive go: out of the car, back to being a civilian, running from the player.
+fn let_captive_go(g: &Game<'_>, ped: &Ped<'_>, flee: bool) {
+    if !is_ped_living(ped) {
+        return;
+    }
+    let _ = ped.set_can_ragdoll(true);
+    if let Ok(Some(veh)) = ped.vehicle() {
+        let _ = ped.leave_vehicle(&veh);
+        if !flee {
+            return;
+        }
+    } else {
+        let _ = ped.clear_tasks();
+    }
+    match (flee, g.player()) {
+        (true, Ok(me)) => {
+            let _ = ped.flee_from(&me.entity());
+        }
+        _ => {
+            let _ = ped.wander();
+        }
     }
 }
 
@@ -876,14 +974,15 @@ fn cleanup_backseat(g: &Game<'_>, backseat: &mut Option<BackseatPhase>, delete_s
 }
 
 fn cleanup_all(g: &Game<'_>, state: &Rc<RefCell<ModState>>, delete_spawned: bool) {
+    let grab_task = state.borrow_mut().grab_task.take();
+    if let Some(id) = grab_task {
+        g.cancel(id);
+    }
     let mut st = state.borrow_mut();
     if let Some(mut cap) = st.captive.take() {
         clear_captive_blips(g, &mut cap);
         if let Some(ped) = g.ped_from_handle(cap.handle) {
-            if is_ped_living(&ped) {
-                let _ = ped.clear_tasks();
-                let _ = ped.wander();
-            }
+            let_captive_go(g, &ped, false);
         }
     }
     if let Some(mut ho) = st.handoff.take() {
@@ -893,45 +992,153 @@ fn cleanup_all(g: &Game<'_>, state: &Rc<RefCell<ModState>>, delete_spawned: bool
 }
 
 // -------------------------------------------------------------------------------------------------
-// Core Gameplay Actions
+// The kidnap key: grab, shove into a car, call for the ransom
 // -------------------------------------------------------------------------------------------------
 
-/// Threaten & kidnap the nearest eligible living human NPC within 6m.
-fn action_kidnap_npc(g: &Game<'_>, state: &Rc<RefCell<ModState>>) -> Result<()> {
-    let me = g.player()?;
-    let me_pos = me.position()?;
-    let me_h = me.handle()?;
-    let sec_h = secondary_player_ped_handle(g);
+/// What the kidnap key does right now, for the menu row and the hints.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum KidnapStep {
+    Grab,
+    ShoveIn,
+    CallRansom,
+    ShowDrop,
+    Regrab,
+    TakeDriver,
+}
 
-    // Prevent overwriting an active live captive without releasing them first.
-    {
-        let st = state.borrow();
-        if let Some(cap) = &st.captive {
-            if !matches!(cap.mode, CaptiveMode::Dead) {
-                return g.notify("You already have a captive! Demand ransom, hold at safehouse, or release them first.");
-            }
+impl KidnapStep {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Grab => "Grab Nearby NPC (Gun Drawn)",
+            Self::ShoveIn => "Shove Captive into Car",
+            Self::CallRansom => "Call the Family for Ransom",
+            Self::ShowDrop => "Show the Ransom Drop",
+            Self::Regrab => "Grab Your Captive Again",
+            Self::TakeDriver => "Take the Driver Hostage",
         }
     }
+}
 
-    // Find closest eligible living human ped within 6m.
+fn kidnap_step(st: &ModState) -> KidnapStep {
+    let live_captive = st.captive.as_ref().filter(|c| !matches!(c.mode, CaptiveMode::Dead));
+    match live_captive.map(|c| c.mode) {
+        Some(CaptiveMode::Grabbed { .. }) => KidnapStep::ShoveIn,
+        Some(CaptiveMode::Seated { .. }) if st.handoff.is_some() => KidnapStep::ShowDrop,
+        Some(CaptiveMode::Seated { .. }) => KidnapStep::CallRansom,
+        Some(_) => KidnapStep::Regrab,
+        None if matches!(st.backseat, Some(BackseatPhase::HoldingDriver { .. })) => KidnapStep::TakeDriver,
+        None => KidnapStep::Grab,
+    }
+}
+
+/// The next thing to do, in one line (menu status description and hints).
+fn next_step_hint(st: &ModState) -> String {
+    let (k, b) = (&st.keys.0, &st.keys.1);
+    if let Some(ho) = &st.handoff {
+        return match ho.phase {
+            HandoffPhase::EnRoute | HandoffPhase::CrewSpawned => format!(
+                "Drive to the yellow Ransom Drop marker (GPS is set) with your captive alive in the car. {k}: show the drop again."
+            ),
+            HandoffPhase::AmbushActive => String::from("Ambush! Take out the red-marked crew to grab the ransom."),
+            HandoffPhase::PeacefulComplete { .. } => String::from("Ransom collected. Grab someone new any time."),
+        };
+    }
+    match st.captive.as_ref().map(|c| c.mode) {
+        Some(CaptiveMode::Grabbed { .. }) => format!(
+            "Walk your captive to a car and press {k} to shove them into the back seat (or get in: they go in the back)."
+        ),
+        Some(CaptiveMode::Seated { .. }) => format!(
+            "Captive is in the car. Press {k} to call the family: you get a ransom drop-off point on the map."
+        ),
+        Some(CaptiveMode::Escaped { .. }) => format!("Your captive is running! Catch up and press {k} next to them."),
+        Some(CaptiveMode::HeldAtSafehouse { .. }) => format!(
+            "Captive held here: the ransom grows, so does police heat. Press {k} next to them to take them with you."
+        ),
+        Some(CaptiveMode::Dead) => String::from(
+            "Captive gone. Demand Ransom anyway for a double-cross shootout, or Release to clear it.",
+        ),
+        None => match st.backseat {
+            Some(BackseatPhase::Hiding { .. }) => format!("Stay in the back seat: the owner comes to drive. {b}: cancel."),
+            Some(BackseatPhase::HoldingDriver { arrived: false, .. }) => format!(
+                "The driver takes you to your waypoint. {b}: re-route to a new waypoint, {k}: take the driver hostage."
+            ),
+            Some(BackseatPhase::HoldingDriver { arrived: true, .. }) => format!(
+                "Arrived. {k}: take the driver hostage, {b}: drive on to a new waypoint, or get out."
+            ),
+            None => format!(
+                "Draw a gun and press {k} next to someone to grab them, or press {b} next to a parked 4-door car to hide in the back."
+            ),
+        },
+    }
+}
+
+fn action_kidnap_key(g: &Game<'_>, state: &Rc<RefCell<ModState>>) -> Result<()> {
+    let step = kidnap_step(&state.borrow());
+    match step {
+        KidnapStep::Grab => grab_new_captive(g, state),
+        KidnapStep::ShoveIn => shove_captive_in(g, state, None),
+        KidnapStep::CallRansom => action_demand_ransom(g, state),
+        KidnapStep::ShowDrop => show_drop(g, state),
+        KidnapStep::Regrab => regrab_captive(g, state),
+        KidnapStep::TakeDriver => take_driver_hostage(g, state),
+    }
+}
+
+fn show_drop(g: &Game<'_>, state: &Rc<RefCell<ModState>>) -> Result<()> {
+    let me_pos = g.player()?.position()?;
+    let Some(drop_pos) = state.borrow().handoff.as_ref().map(|h| h.drop_pos) else {
+        return Ok(());
+    };
+    let _ = g.set_waypoint(drop_pos);
+    g.notify(&format!(
+        "Ransom drop: {}m away (yellow marker, GPS set).",
+        me_pos.distance(drop_pos) as u32
+    ))
+}
+
+/// The closest living human NPC (not the player or the partner) within `range` of `at`.
+fn nearest_grabbable<'g>(g: &'g Game<'g>, at: Vec3, range: f32, me_h: ScriptHandle) -> Option<Ped<'g>> {
+    let sec_h = secondary_player_ped_handle(g);
     let mut best: Option<(f32, Ped<'_>)> = None;
-    for ped in g.peds_near(me_pos, KIDNAP_RANGE_M) {
+    for ped in g.peds_near(at, range) {
         let Ok(ph) = ped.handle() else { continue };
         if ph == me_h || is_partner_ped(&ped, sec_h) {
             continue;
         }
-        if !is_ped_living(&ped) || !is_ped_human(g, &ped) {
+        if !is_ped_living(&ped) || !is_ped_human(g, &ped) || ped.vehicle().ok().flatten().is_some() {
             continue;
         }
         let Ok(pos) = ped.position() else { continue };
-        let d = me_pos.distance(pos);
-        if d <= KIDNAP_RANGE_M && best.as_ref().is_none_or(|(bd, _)| d < *bd) {
+        let d = at.distance(pos);
+        if d <= range && best.as_ref().is_none_or(|(bd, _)| d < *bd) {
             best = Some((d, ped));
         }
     }
+    best.map(|(_, p)| p)
+}
 
-    let Some((_, target)) = best else {
-        return g.notify("No nearby NPC within 6m to threaten.");
+/// Takes hold of `target` in front of the player and starts the every-frame hold.
+fn start_grab(g: &Game<'_>, state: &Rc<RefCell<ModState>>, me: &viper::Player<'_>, target: &Ped<'_>) {
+    let _ = target.clear_tasks();
+    let _ = target.set_can_ragdoll(false);
+    let _ = target.stand_still(Some(800));
+    if let (Ok(pos), Ok(heading)) = (me.position(), me.heading()) {
+        let _ = target.entity().set_position(ahead_of(pos, heading, GRAB_HOLD_OFFSET_M));
+        let _ = target.entity().set_heading(heading);
+    }
+    ensure_grab_loop(g, state);
+}
+
+fn grab_new_captive(g: &Game<'_>, state: &Rc<RefCell<ModState>>) -> Result<()> {
+    let me = g.player()?;
+    let me_pos = me.position()?;
+    let me_h = me.handle()?;
+
+    if me.vehicle().ok().flatten().is_some() {
+        return g.notify("Get out of the car to grab someone (or use Backseat Ambush).");
+    }
+    let Some(target) = nearest_grabbable(g, me_pos, GRAB_RANGE_M, me_h) else {
+        return g.notify(&format!("Nobody within {GRAB_RANGE_M:.0}m to grab. Get right next to them."));
     };
 
     let target_h = target.handle()?;
@@ -939,7 +1146,7 @@ fn action_kidnap_npc(g: &Game<'_>, state: &Rc<RefCell<ModState>>) -> Result<()> 
     let target_armed = target.is_armed().unwrap_or(false);
     let target_hostile = relationship_between_peds(g, target_h, me_h) == REL_HATE;
 
-    // 1. Check armed / LEO / security resistance.
+    // 1. Armed / LEO / security targets fight back.
     match evaluate_target_resistance(target_armed, target_model, target_hostile) {
         ResistanceOutcome::FightsBackLeo => {
             let _ = target.clear_tasks();
@@ -956,8 +1163,17 @@ fn action_kidnap_npc(g: &Game<'_>, state: &Rc<RefCell<ModState>>) -> Result<()> 
         ResistanceOutcome::Complies => {}
     }
 
-    // 2. Evaluate crowd witnesses within 25m.
+    // 2. Nobody goes along with empty hands: they shove you off and run.
+    if !me.is_armed().unwrap_or(false) {
+        let _ = target.clear_tasks();
+        let _ = target.flee_from(&me.entity());
+        let _ = g.subtitle("They pulled free and ran. Draw a gun first, then grab them.", 4000);
+        return Ok(());
+    }
+
+    // 3. Crowd witnesses within 25m panic and may call the cops.
     let cfg = state.borrow().config;
+    let sec_h = secondary_player_ped_handle(g);
     let mut witnesses: Vec<Ped<'_>> = Vec::new();
     for ped in g.peds_near(me_pos, WITNESS_RADIUS_M) {
         let Ok(ph) = ped.handle() else { continue };
@@ -969,7 +1185,6 @@ fn action_kidnap_npc(g: &Game<'_>, state: &Rc<RefCell<ModState>>) -> Result<()> 
         }
         witnesses.push(ped);
     }
-
     let current_wanted = me.wanted_level().unwrap_or(0);
     let crowd_res = evaluate_crowd_witness_heat(witnesses.len(), cfg.crowd_witness_heat, current_wanted);
     if crowd_res.witnesses_panic {
@@ -981,54 +1196,20 @@ fn action_kidnap_npc(g: &Game<'_>, state: &Rc<RefCell<ModState>>) -> Result<()> 
         let _ = me.set_wanted_level(stars);
     }
 
-    // 3. Classify NPC archetype & ransom profile.
-    let near_vehicle = target.vehicle().ok().flatten().is_some()
-        || g.nearest_vehicle(VEHICLE_SEARCH_RANGE_M).is_ok();
+    // 4. Who they are and what they are worth.
+    let near_vehicle = g.nearest_vehicle(VEHICLE_SEARCH_RANGE_M).is_ok();
     let in_interior = target.entity().interior().ok().flatten().is_some();
     let profile = classify_npc(target_model, near_vehicle, in_interior);
 
-    // 4. Find vehicle & free passenger seat to put captive into.
-    let target_veh = me
-        .vehicle()
-        .ok()
-        .flatten()
-        .or_else(|| g.nearest_vehicle(VEHICLE_SEARCH_RANGE_M).ok());
-
-    let mut assigned_vehicle = None;
-    let mut assigned_seat = None;
-    let _ = target.clear_tasks();
-
-    if let Some(veh) = target_veh {
-        if let Some(seat) = find_free_passenger_seat(&veh) {
-            assigned_vehicle = veh.handle().ok();
-            assigned_seat = Some(seat);
-            let dist_to_veh = target
-                .position()
-                .ok()
-                .and_then(|tp| veh.position().ok().map(|vp| tp.distance(vp)))
-                .unwrap_or(99.0);
-            if dist_to_veh <= 4.5 {
-                let _ = target.put_in_vehicle(&veh, seat);
-            } else {
-                let _ = target.enter_vehicle(&veh, seat, Gait::Run, Some(10_000));
-            }
-        }
-    }
-
-    if assigned_vehicle.is_none() {
-        // Follow player closely on foot until they reach a vehicle.
-        let _ = target.follow(&me.entity(), Vec3::new(0.0, -1.6, 0.0), Gait::Run, Some(60_000));
-    }
-
-    // 5. Add tracking blip & store captive state.
+    // 5. Take hold of them.
+    start_grab(g, state, &me, &target);
     let blip = g.add_blip_on_ped(BlipType::LOCATION, &target).ok();
     if let Some(b) = blip {
         let _ = g.set_blip_style(b, BlipType::BLUE, true);
         let _ = g.set_blip_name(b, "Captive");
     }
-
     let now = g.now_ms();
-    {
+    let key = {
         let mut st = state.borrow_mut();
         if let Some(mut old) = st.captive.take() {
             clear_captive_blips(g, &mut old);
@@ -1037,54 +1218,313 @@ fn action_kidnap_npc(g: &Game<'_>, state: &Rc<RefCell<ModState>>) -> Result<()> 
             handle: target_h,
             profile,
             current_ransom: profile.base_ransom,
-            mode: CaptiveMode::InTransit {
-                assigned_vehicle,
-                assigned_seat,
-                last_task_ms: now,
-            },
+            mode: CaptiveMode::Grabbed { last_task_ms: now },
             blip,
             safehouse_blip: None,
         });
-    }
+        st.keys.0.clone()
+    };
 
     let crowd_note = if crowd_res.raise_wanted_to.is_some() {
-        format!(" ({} witnesses called cops!)", witnesses.len())
+        format!(" {} witnesses called the cops!", witnesses.len())
     } else if crowd_res.witnesses_panic {
-        format!(" ({} witnesses fled)", witnesses.len())
+        format!(" {} witnesses fled.", witnesses.len())
     } else {
         String::new()
     };
-
-    let msg = match profile.archetype {
-        NpcArchetype::Civilian => format!(
-            "Kidnapped {}! Ransom: ${} (or Accept Begging: ${}){}",
-            profile.archetype.label(),
-            profile.base_ransom,
-            profile.beg_offer,
-            crowd_note
-        ),
-        _ => format!(
-            "Kidnapped {}! Est. Ransom: ${} + {} (${}){}",
-            profile.archetype.label(),
-            profile.base_ransom,
-            profile.bonus_kind.label(),
-            profile.bonus_value,
-            crowd_note
-        ),
+    let worth = match profile.archetype {
+        NpcArchetype::Civilian => format!("${} ransom (or ${} if you let them beg)", profile.base_ransom, profile.beg_offer),
+        _ => format!("${} ransom + {} (${})", profile.base_ransom, profile.bonus_kind.label(), profile.bonus_value),
     };
-    let _ = g.subtitle(&msg, 5000);
-    viper::log!("kidnap-ransom: {}", msg);
+    let _ = g.notify(&format!("Grabbed a {}: {worth}.{crowd_note}", profile.archetype.label()));
+    let _ = g.subtitle(
+        &format!("Walk them to a car and press {key} to shove them into the back seat."),
+        5000,
+    );
+    viper::log!("kidnap-ransom: grabbed {} ({worth})", profile.archetype.label());
     Ok(())
 }
 
-/// Backseat Ambush (`backseat_ambush`): slip into a parked car's rear seat, wait for/lure a driver,
-/// and hold them at gunpoint to drive to your map waypoint.
+/// The kidnap key next to a captive who got away or is held at the safehouse: take hold again.
+fn regrab_captive(g: &Game<'_>, state: &Rc<RefCell<ModState>>) -> Result<()> {
+    let me = g.player()?;
+    let me_pos = me.position()?;
+    let handle = match state.borrow().captive.as_ref() {
+        Some(c) => c.handle,
+        None => return Ok(()),
+    };
+    let Some(ped) = g.ped_from_handle(handle).filter(is_ped_living) else {
+        if let Some(c) = state.borrow_mut().captive.as_mut() {
+            c.mode = CaptiveMode::Dead;
+        }
+        return g.notify("Your captive is gone.");
+    };
+    if me.vehicle().ok().flatten().is_some() {
+        return g.notify("Get out of the car to grab your captive.");
+    }
+    let dist = ped.position().map(|p| p.distance(me_pos)).unwrap_or(999.0);
+    if dist > GRAB_RANGE_M + 0.5 {
+        return g.notify(&format!("Your captive is {}m away: get right next to them.", dist as u32));
+    }
+    if !me.is_armed().unwrap_or(false) {
+        return g.notify("Draw a gun first.");
+    }
+    if let Ok(Some(veh)) = ped.vehicle() {
+        let _ = ped.leave_vehicle_warp(&veh);
+    }
+    start_grab(g, state, &me, &ped);
+    let now = g.now_ms();
+    let key = {
+        let mut st = state.borrow_mut();
+        let key = st.keys.0.clone();
+        if let Some(cap) = st.captive.as_mut() {
+            if let Some(b) = cap.safehouse_blip.take() {
+                let _ = g.remove_blip(b);
+            }
+            if matches!(cap.mode, CaptiveMode::HeldAtSafehouse { .. }) {
+                cap.profile.base_ransom = cap.current_ransom;
+            }
+            cap.mode = CaptiveMode::Grabbed { last_task_ms: now };
+        }
+        key
+    };
+    let _ = g.subtitle(&format!("Got them. Walk them to a car and press {key} to shove them in."), 4000);
+    Ok(())
+}
+
+/// Puts the grabbed captive into a car's back seat: `into` (the car the player just got into),
+/// else the closest car within reach.
+fn shove_captive_in(g: &Game<'_>, state: &Rc<RefCell<ModState>>, into: Option<viper::Vehicle<'_>>) -> Result<()> {
+    let handle = match state.borrow().captive.as_ref() {
+        Some(c) if matches!(c.mode, CaptiveMode::Grabbed { .. }) => c.handle,
+        _ => return Ok(()),
+    };
+    let Some(ped) = g.ped_from_handle(handle).filter(is_ped_living) else {
+        return Ok(());
+    };
+    let veh = match into {
+        Some(v) => v,
+        None => match g.nearest_vehicle(SHOVE_CAR_RANGE_M) {
+            Ok(v) => v,
+            Err(_) => {
+                return g.notify(&format!(
+                    "No car within {SHOVE_CAR_RANGE_M:.0}m. Walk your captive to one (or Hold at Safehouse from the menu)."
+                ))
+            }
+        },
+    };
+    let Some(seat) = captive_seat(&veh) else {
+        return g.notify("No free back seat in that car. Try another one.");
+    };
+    let _ = ped.set_can_ragdoll(true);
+    let _ = ped.clear_tasks();
+    ped.put_in_vehicle(&veh, seat)?;
+    calm_ped(&ped);
+    let veh_h = veh.handle()?;
+    // From outside the car (the key): you jump in behind the wheel too. A captive left in a car
+    // without you would climb out after you.
+    let outside = g.player().ok().is_some_and(|me| me.vehicle().ok().flatten().is_none());
+    if outside && veh.is_seat_free(Seat::Driver).unwrap_or(false) {
+        take_the_wheel(g, veh_h, 0);
+    }
+    let key = {
+        let mut st = state.borrow_mut();
+        if let Some(cap) = st.captive.as_mut() {
+            cap.mode = CaptiveMode::Seated { vehicle: veh_h };
+        }
+        st.keys.0.clone()
+    };
+    let _ = g.subtitle(
+        &format!("Captive is in the back seat. Press {key} to call the family and get a ransom drop-off point."),
+        5500,
+    );
+    viper::log!("kidnap-ransom: captive seated in passenger seat {}", seat.script_index());
+    Ok(())
+}
+
+/// The kidnap key in a Backseat Ambush: the driver becomes your captive (moved to a back seat)
+/// and you take the wheel.
+fn take_driver_hostage(g: &Game<'_>, state: &Rc<RefCell<ModState>>) -> Result<()> {
+    let Some(BackseatPhase::HoldingDriver { vehicle, driver, .. }) = state.borrow().backseat else {
+        return Ok(());
+    };
+    let (Some(veh), Some(drv)) = (g.vehicle_from_handle(vehicle), g.ped_from_handle(driver).filter(is_ped_living)) else {
+        return g.notify("The driver is gone.");
+    };
+    let model = drv.model().map(|m| m.hash()).unwrap_or(0);
+    let profile = classify_npc(model, true, false);
+    let _ = drv.clear_tasks();
+    // A free back seat; else the front passenger seat (the player takes the wheel right away, so
+    // the game has no empty wheel to move them to).
+    let seat = back_seat(&veh).or_else(|| veh.is_seat_free(Seat::Passenger(0)).unwrap_or(false).then_some(Seat::Passenger(0)));
+    let Some(seat) = seat else {
+        return g.notify("No free seat to move the driver to.");
+    };
+    drv.put_in_vehicle(&veh, seat)?;
+    calm_ped(&drv);
+    // A frame or two after the wheel frees up: in the same frame the game throws the player out.
+    g.after(500, move |g| {
+        take_the_wheel(g, vehicle, 0);
+        Ok(())
+    });
+    let blip = g.add_blip_on_ped(BlipType::LOCATION, &drv).ok();
+    if let Some(b) = blip {
+        let _ = g.set_blip_style(b, BlipType::BLUE, true);
+        let _ = g.set_blip_name(b, "Captive");
+    }
+    let key = {
+        let mut st = state.borrow_mut();
+        st.backseat = None;
+        if let Some(mut old) = st.captive.take() {
+            clear_captive_blips(g, &mut old);
+        }
+        st.captive = Some(ActiveCaptive {
+            handle: driver,
+            profile,
+            current_ransom: profile.base_ransom,
+            mode: CaptiveMode::Seated { vehicle },
+            blip,
+            safehouse_blip: None,
+        });
+        st.keys.0.clone()
+    };
+    let _ = g.subtitle(
+        &format!(
+            "The driver ({}) is your captive now and you have the wheel. Press {key} to call for the ransom.",
+            profile.archetype.label()
+        ),
+        5500,
+    );
+    Ok(())
+}
+
+/// Puts the player behind the wheel of `vehicle`. The game sometimes refuses for a moment right
+/// after the wheel frees up, so it tries again a few times.
+fn take_the_wheel(g: &Game<'_>, vehicle: ScriptHandle, attempt: u32) {
+    let (Ok(me), Some(v)) = (g.player(), g.vehicle_from_handle(vehicle)) else { return };
+    if sits_in(&v, Seat::Driver, &me) {
+        return;
+    }
+    match me.enter(&v) {
+        Ok(()) => {
+            viper::log!("kidnap-ransom: player at the wheel (attempt {attempt})");
+            // Check it held.
+            if attempt < 5 {
+                g.after(1500, move |g| {
+                    take_the_wheel(g, vehicle, attempt + 1);
+                    Ok(())
+                });
+            }
+        }
+        Err(e) if attempt < 5 => {
+            viper::log!("kidnap-ransom: wheel refused ({e:?}), again");
+            g.after(400, move |g| {
+                take_the_wheel(g, vehicle, attempt + 1);
+                Ok(())
+            });
+        }
+        Err(e) => viper::log!("kidnap-ransom: could not take the wheel: {e:?}"),
+    }
+}
+
+fn ensure_grab_loop(g: &Game<'_>, state: &Rc<RefCell<ModState>>) {
+    if state.borrow().grab_task.is_some() {
+        return;
+    }
+    let st = Rc::clone(state);
+    let id = g.every(GRAB_TICK_MS, move |g| tick_grab(g, &st));
+    state.borrow_mut().grab_task = Some(id);
+}
+
+/// Every frame while a captive is grabbed: keeps them right in front of the player.
+fn tick_grab(g: &Game<'_>, state: &Rc<RefCell<ModState>>) -> Result<Flow> {
+    let grabbed = match state.borrow().captive.as_ref() {
+        Some(c) => match c.mode {
+            CaptiveMode::Grabbed { last_task_ms } => Some((c.handle, last_task_ms)),
+            _ => None,
+        },
+        None => None,
+    };
+    let Some((handle, last_task_ms)) = grabbed else {
+        state.borrow_mut().grab_task = None;
+        return Ok(Flow::Stop);
+    };
+    let Ok(me) = g.player() else {
+        return Ok(Flow::Continue);
+    };
+    let now = g.now_ms();
+    let Some(ped) = g.ped_from_handle(handle).filter(is_ped_living) else {
+        let mut st = state.borrow_mut();
+        if let Some(cap) = st.captive.as_mut() {
+            cap.mode = CaptiveMode::Dead;
+            clear_captive_blips(g, cap);
+        }
+        let _ = g.subtitle("Your captive is down.", 3500);
+        return Ok(Flow::Continue);
+    };
+
+    // The player got into a car: the captive goes into its back seat.
+    if let Ok(Some(veh)) = me.vehicle() {
+        if captive_seat(&veh).is_some() {
+            let _ = shove_captive_in(g, state, Some(veh));
+        } else {
+            let _ = ped.set_can_ragdoll(true);
+            let _ = ped.flee_from(&me.entity());
+            if let Some(cap) = state.borrow_mut().captive.as_mut() {
+                cap.mode = CaptiveMode::Escaped { since_ms: now };
+            }
+            let _ = g.subtitle("No seat for your captive in this car: they got away from you!", 4000);
+        }
+        return Ok(Flow::Continue);
+    }
+    if !me.is_alive() {
+        let _ = ped.set_can_ragdoll(true);
+        if let Some(cap) = state.borrow_mut().captive.as_mut() {
+            cap.mode = CaptiveMode::Escaped { since_ms: now };
+        }
+        return Ok(Flow::Continue);
+    }
+
+    let (Ok(my_pos), Ok(heading)) = (me.position(), me.heading()) else {
+        return Ok(Flow::Continue);
+    };
+    let target = ahead_of(my_pos, heading, GRAB_HOLD_OFFSET_M);
+    let cur = ped.position().unwrap_or(target);
+    let next = if cur.distance(target) >= GRAB_SNAP_DIST_M {
+        target
+    } else {
+        Vec3::new(
+            cur.x + (target.x - cur.x) * GRAB_LERP,
+            cur.y + (target.y - cur.y) * GRAB_LERP,
+            cur.z + (target.z - cur.z) * GRAB_LERP,
+        )
+    };
+    let _ = ped.entity().set_position(next);
+    let _ = ped.entity().set_heading(heading);
+    if let Ok(v) = me.velocity() {
+        let _ = ped.entity().set_velocity(v);
+    }
+    if now.saturating_sub(last_task_ms) >= GRAB_TASK_REFRESH_MS {
+        let _ = ped.clear_tasks();
+        let _ = ped.stand_still(Some(GRAB_TASK_REFRESH_MS as u32 + 300));
+        if let Some(cap) = state.borrow_mut().captive.as_mut() {
+            cap.mode = CaptiveMode::Grabbed { last_task_ms: now };
+        }
+    }
+    Ok(Flow::Continue)
+}
+
+// -------------------------------------------------------------------------------------------------
+// Backseat Ambush
+// -------------------------------------------------------------------------------------------------
+
+/// Backseat Ambush (`backseat_ambush`): slip into a parked car's back seat, wait for the owner
+/// (or hold the driver at gunpoint) and have them drive you to your map waypoint.
 fn action_backseat_ambush(g: &Game<'_>, state: &Rc<RefCell<ModState>>) -> Result<()> {
     let me = g.player()?;
     let me_pos = me.position()?;
     let now = g.now_ms();
 
-    // If already in a backseat ambush:
     let existing = state.borrow().backseat;
     if let Some(phase) = existing {
         match phase {
@@ -1096,89 +1536,85 @@ fn action_backseat_ambush(g: &Game<'_>, state: &Rc<RefCell<ModState>>) -> Result
             }
             BackseatPhase::HoldingDriver {
                 vehicle,
+                seat,
                 driver,
                 spawned_driver,
                 ..
             } => {
-                // Re-route driver to updated map waypoint!
-                if let (Some(veh), Some(drv)) =
-                    (g.vehicle_from_handle(vehicle), g.ped_from_handle(driver))
-                {
+                if let (Some(veh), Some(drv)) = (g.vehicle_from_handle(vehicle), g.ped_from_handle(driver)) {
                     let dest = resolve_backseat_destination(g, me_pos, me.heading().unwrap_or(0.0));
-                    let _ = drv.drive_to(
-                        &veh,
-                        dest,
-                        BACKSEAT_DRIVE_SPEED_MPS,
-                        DrivingStyle::NORMAL,
-                        BACKSEAT_ARRIVAL_RADIUS_M,
-                    );
+                    let leg_end = order_drive_leg(g, &drv, &veh, me_pos, dest);
                     state.borrow_mut().backseat = Some(BackseatPhase::HoldingDriver {
                         vehicle,
+                        seat,
                         driver,
                         spawned_driver,
                         dest,
+                        leg_end,
                         last_drive_cmd_ms: now,
+                        arrived: false,
                     });
-                    let _ = g.subtitle("Re-routed driver at gunpoint to your waypoint!", 3500);
+                    let _ = g.subtitle(
+                        &format!("Gun to their head: \"Drive!\" Heading {}m to your waypoint.", me_pos.distance(dest) as u32),
+                        3500,
+                    );
                     return Ok(());
-                } else {
-                    let mut st = state.borrow_mut();
-                    cleanup_backseat(g, &mut st.backseat, true);
-                    return g.notify("Backseat ambush ended.");
                 }
+                let mut st = state.borrow_mut();
+                cleanup_backseat(g, &mut st.backseat, true);
+                return g.notify("Backseat ambush ended.");
             }
         }
     }
 
-    // Find nearest parked/slow vehicle within 8m with a free rear/passenger seat and no active driver.
-    let veh = g
-        .nearest_vehicle(BACKSEAT_CAR_RANGE_M)
-        .map_err(|_| Error::NotFound);
-    let Ok(veh) = veh else {
-        return g.notify("No parked vehicle within 8m for Backseat Ambush.");
-    };
-
-    if veh.speed().unwrap_or(0.0) > 2.5 {
-        return g.notify("Target vehicle is moving too fast — find a parked car.");
+    if me.vehicle().ok().flatten().is_some() {
+        return g.notify("Get out first: Backseat Ambush starts next to a parked car.");
     }
-
-    let Some(rear_seat) = find_rear_seat(&veh) else {
-        return g.notify("This vehicle has no free passenger/backseat.");
+    let Ok(veh) = g.nearest_vehicle(BACKSEAT_CAR_RANGE_M) else {
+        return g.notify("No car within 8m for Backseat Ambush.");
     };
-
+    if veh.speed().unwrap_or(0.0) > 2.5 {
+        return g.notify("That car is moving: pick a parked or stopped one.");
+    }
+    // A real back seat behind its own door: the back of a 2-door car is reached through the
+    // front, and the game moves a player sat there over to the wheel (measured headless: a
+    // 2-door reports 4 doors with hood and trunk, a 4-door 6).
+    let rear_doors = veh.door_count().unwrap_or(0) >= 6;
+    let Some(seat) = back_seat(&veh).filter(|_| rear_doors) else {
+        return g.notify("Backseat Ambush needs a 4-door car with a free back seat.");
+    };
     let veh_h = veh.handle()?;
     let existing_driver = veh.driver().ok().flatten();
 
-    // Slip player into the rear seat!
-    me.put_in_vehicle(&veh, rear_seat)?;
+    // Slip into the back seat.
+    me.put_in_vehicle(&veh, seat)?;
 
     if let Some(drv) = existing_driver {
         let drv_h = drv.handle()?;
+        let _ = drv.clear_tasks();
         let dest = resolve_backseat_destination(g, me_pos, me.heading().unwrap_or(0.0));
-        let _ = drv.drive_to(
-            &veh,
-            dest,
-            BACKSEAT_DRIVE_SPEED_MPS,
-            DrivingStyle::NORMAL,
-            BACKSEAT_ARRIVAL_RADIUS_M,
-        );
+        let leg_end = order_drive_leg(g, &drv, &veh, me_pos, dest);
         state.borrow_mut().backseat = Some(BackseatPhase::HoldingDriver {
             vehicle: veh_h,
+            seat,
             driver: drv_h,
             spawned_driver: false,
             dest,
+            leg_end,
             last_drive_cmd_ms: now,
+            arrived: false,
         });
-        let _ = g.subtitle("Slipped into backseat! Holding driver at gunpoint — driving to waypoint!", 4500);
+        let _ = g.subtitle("You slipped into the back seat with a gun on the driver: \"Drive!\"", 4500);
     } else {
         state.borrow_mut().backseat = Some(BackseatPhase::Hiding {
             vehicle: veh_h,
-            seat: rear_seat,
+            seat,
             started_ms: now,
             lured_driver: None,
+            lured_ms: 0,
             spawned_driver: false,
         });
-        let _ = g.subtitle("Hiding in backseat... Waiting for driver. Set a map waypoint!", 4500);
+        let _ = g.subtitle("Hiding in the back seat. Wait for the owner, and set a map waypoint.", 4500);
     }
     Ok(())
 }
@@ -1188,96 +1624,110 @@ fn resolve_backseat_destination(g: &Game<'_>, from: Vec3, heading: f32) -> Vec3 
         let wz = resolve_ground_z(g, wx, wy, from.z);
         return Vec3::new(wx, wy, wz);
     }
-    // Default destination 350m ahead if no waypoint is placed.
-    let dx = -approx_sin(heading) * 350.0;
-    let dy = approx_cos(heading) * 350.0;
-    let tx = from.x + dx;
-    let ty = from.y + dy;
-    let tz = resolve_ground_z(g, tx, ty, from.z);
-    Vec3::new(tx, ty, tz)
+    // No waypoint: 350m ahead.
+    let t = ahead_of(from, heading, 350.0);
+    Vec3::new(t.x, t.y, resolve_ground_z(g, t.x, t.y, from.z))
 }
 
-/// Toggle holding the active captive at the current location / safehouse.
+/// Orders the driver to the end of the next leg toward `dest`; returns that point.
+fn order_drive_leg(g: &Game<'_>, drv: &Ped<'_>, veh: &viper::Vehicle<'_>, from: Vec3, dest: Vec3) -> Vec3 {
+    let (x, y) = next_leg_xy(from, dest);
+    let leg_end = if x == dest.x && y == dest.y {
+        dest
+    } else {
+        Vec3::new(x, y, resolve_ground_z(g, x, y, from.z))
+    };
+    let _ = veh.set_engine_on(true, true, false);
+    let _ = drv.drive_to(veh, leg_end, BACKSEAT_DRIVE_SPEED_MPS, DrivingStyle::NORMAL, 10.0);
+    leg_end
+}
+
+/// Whether the player still sits in `seat` of `veh`; puts them back once when the game moved
+/// them (e.g. over to the wheel). False when they left the car.
+fn keep_player_in_seat(me: &viper::Player<'_>, veh: &viper::Vehicle<'_>, seat: Seat) -> bool {
+    let in_this_car = me.vehicle().ok().flatten().is_some_and(|v| v.address() == veh.address());
+    if !in_this_car {
+        return false;
+    }
+    if !sits_in(veh, seat, me) && sits_in(veh, Seat::Driver, me) {
+        viper::log!("kidnap-ransom: the game moved the player to the wheel; back to the back seat");
+        let _ = me.put_in_vehicle(veh, seat);
+    }
+    true
+}
+
+// -------------------------------------------------------------------------------------------------
+// Safehouse, ransom, release
+// -------------------------------------------------------------------------------------------------
+
+/// Hold the captive here (they stay put; the ransom grows while police heat rises), or take
+/// them back from the safehouse.
 fn action_hold_at_safehouse(g: &Game<'_>, state: &Rc<RefCell<ModState>>) -> Result<()> {
     let me = g.player()?;
+    let me_pos = me.position()?;
     let now = g.now_ms();
 
+    let (handle, mode) = match state.borrow().captive.as_ref() {
+        Some(c) => (c.handle, c.mode),
+        None => return g.notify("No captive to hold at a safehouse."),
+    };
+    if matches!(mode, CaptiveMode::Dead) {
+        return g.notify("Your captive is gone: nobody to hold.");
+    }
+    if matches!(mode, CaptiveMode::HeldAtSafehouse { .. }) {
+        return regrab_captive(g, state);
+    }
+    let Some(ped) = g.ped_from_handle(handle).filter(is_ped_living) else {
+        if let Some(c) = state.borrow_mut().captive.as_mut() {
+            c.mode = CaptiveMode::Dead;
+        }
+        return g.notify("Your captive is gone.");
+    };
+    let dist = ped.position().map(|p| p.distance(me_pos)).unwrap_or(999.0);
+    if dist > SAFEHOUSE_REACH_M {
+        return g.notify(&format!("Your captive is {}m away: get next to them (or their car) first.", dist as u32));
+    }
+    if me.vehicle().ok().flatten().is_some() {
+        return g.notify("Get out of the car where you want to hold your captive.");
+    }
+
+    let anchor = me.ahead(1.5).unwrap_or(me_pos);
+    if let Ok(Some(veh)) = ped.vehicle() {
+        let _ = ped.leave_vehicle_warp(&veh);
+    }
+    let _ = ped.set_can_ragdoll(true);
+    let _ = ped.clear_tasks();
+    let _ = ped.teleport(anchor);
+    let _ = ped.stand_still(None);
+
+    let sh_blip = g.add_blip(BlipType::LOCATION, anchor).ok();
+    if let Some(b) = sh_blip {
+        let _ = g.set_blip_style(b, BlipType::PINK, true);
+        let _ = g.set_blip_name(b, "Safehouse Hold");
+    }
     let mut st = state.borrow_mut();
-    let Some(cap) = st.captive.as_mut() else {
-        return g.notify("No active captive to hold at a safehouse.");
+    let Some(cap) = st.captive.as_mut() else { return Ok(()) };
+    cap.safehouse_blip = sh_blip;
+    cap.profile.base_ransom = cap.current_ransom; // keep any previously grown base
+    cap.mode = CaptiveMode::HeldAtSafehouse {
+        anchor,
+        held_since_ms: now,
+        last_warn_heat: 0,
+        last_stars_triggered: 0,
     };
-
-    if matches!(cap.mode, CaptiveMode::Dead) {
-        return g.notify("Your captive is dead — you cannot hold them at a safehouse.");
-    }
-
-    let Some(ped) = g.ped_from_handle(cap.handle) else {
-        cap.mode = CaptiveMode::Dead;
-        return g.notify("Captive is gone.");
-    };
-    if !is_ped_living(&ped) {
-        cap.mode = CaptiveMode::Dead;
-        return g.notify("Captive is dead.");
-    }
-
-    match cap.mode {
-        CaptiveMode::HeldAtSafehouse { .. } => {
-            // Pick captive back up from safehouse into transit!
-            if let Some(b) = cap.safehouse_blip.take() {
-                let _ = g.remove_blip(b);
-            }
-            let _ = ped.clear_tasks();
-            let _ = ped.follow(&me.entity(), Vec3::new(0.0, -1.6, 0.0), Gait::Run, Some(60_000));
-            cap.mode = CaptiveMode::InTransit {
-                assigned_vehicle: None,
-                assigned_seat: None,
-                last_task_ms: now,
-            };
-            let msg = format!(
-                "Picked up {}! Ransom value locked at ${}.",
-                cap.profile.archetype.label(),
-                cap.current_ransom
-            );
-            let _ = g.subtitle(&msg, 4000);
-        }
-        CaptiveMode::InTransit { .. } => {
-            // Park/secure captive here!
-            let anchor = me.ahead(1.5).unwrap_or_else(|_| me.position().unwrap_or_default());
-            if let Ok(Some(veh)) = ped.vehicle() {
-                let _ = ped.leave_vehicle_warp(&veh);
-            }
-            let _ = ped.clear_tasks();
-            let _ = ped.teleport(anchor);
-            let _ = ped.stand_still(None);
-
-            let sh_blip = g.add_blip(BlipType::LOCATION, anchor).ok();
-            if let Some(b) = sh_blip {
-                let _ = g.set_blip_style(b, BlipType::PINK, true);
-                let _ = g.set_blip_name(b, "Safehouse Hold");
-            }
-            cap.safehouse_blip = sh_blip;
-            cap.profile.base_ransom = cap.current_ransom; // keep any previously grown base
-            cap.mode = CaptiveMode::HeldAtSafehouse {
-                anchor,
-                held_since_ms: now,
-                last_warn_heat: 0,
-                last_stars_triggered: 0,
-            };
-            let max_r = (cap.profile.base_ransom as u64 * 5 / 2) as u32;
-            let msg = format!(
-                "Holding {} here! Ransom grows +${}/min (up to ${}), but police heat will rise.",
-                cap.profile.archetype.label(),
-                cap.profile.archetype.safehouse_growth_per_min(),
-                max_r
-            );
-            let _ = g.subtitle(&msg, 5000);
-        }
-        CaptiveMode::Dead => {}
-    }
+    let max_r = (cap.profile.base_ransom as u64 * 5 / 2) as u32;
+    let msg = format!(
+        "Holding {} here! Ransom grows +${}/min (up to ${}), but police heat will rise.",
+        cap.profile.archetype.label(),
+        cap.profile.archetype.safehouse_growth_per_min(),
+        max_r
+    );
+    let _ = g.subtitle(&msg, 5000);
     Ok(())
 }
 
-/// Start a ransom handoff drop location (uses map waypoint if >= 60m away, else 250–500m away).
+/// The ransom call: the family names a drop-off point (map waypoint if >= 60m away, else
+/// 250-500m away), marked on the map with GPS.
 fn action_demand_ransom(g: &Game<'_>, state: &Rc<RefCell<ModState>>) -> Result<()> {
     let me = g.player()?;
     let me_pos = me.position()?;
@@ -1286,10 +1736,11 @@ fn action_demand_ransom(g: &Game<'_>, state: &Rc<RefCell<ModState>>) -> Result<(
     let (archetype, ransom_payout, bonus_kind, bonus_value, captive_dead) = {
         let st = state.borrow();
         if st.handoff.is_some() {
-            return g.notify("A ransom handoff is already active! Head to the yellow drop blip.");
+            drop(st);
+            return show_drop(g, state);
         }
         let Some(cap) = &st.captive else {
-            return g.notify("Kidnap an NPC first before demanding ransom!");
+            return g.notify("Kidnap someone first, then call for the ransom.");
         };
         (
             cap.profile.archetype,
@@ -1300,7 +1751,6 @@ fn action_demand_ransom(g: &Game<'_>, state: &Rc<RefCell<ModState>>) -> Result<(
         )
     };
 
-    // Determine drop location: map waypoint (>= 60m) or deterministic 250-500m point.
     let drop_pos = if let Some((wx, wy)) = g.waypoint() {
         let wz = resolve_ground_z(g, wx, wy, me_pos.z);
         let wp = Vec3::new(wx, wy, wz);
@@ -1333,20 +1783,18 @@ fn action_demand_ransom(g: &Game<'_>, state: &Rc<RefCell<ModState>>) -> Result<(
     });
 
     let dist = me_pos.distance(drop_pos) as u32;
-    let warn = if captive_dead {
-        " WARNING: Captive is dead — expect a double-cross ambush!"
-    } else {
-        " Bring the captive alive for better odds, or go solo and fight for the stash."
-    };
-    let msg = format!(
-        "Ransom call placed! Drop set {}m away (${} + {}).{}",
-        dist,
-        ransom_payout,
-        bonus_kind.label(),
-        warn
+    let _ = g.big_message(
+        "RANSOM CALL",
+        &format!("\"${ransom_payout} at the drop. Come alone.\" Drop-off {dist}m away: follow the yellow marker."),
+        5.0,
     );
-    let _ = g.subtitle(&msg, 5500);
-    viper::log!("kidnap-ransom: {}", msg);
+    let warn = if captive_dead {
+        "Your captive is gone: expect a double-cross shootout at the drop."
+    } else {
+        "Bring the captive alive in your car. Show up without them and it turns into a shootout."
+    };
+    let _ = g.notify(warn);
+    viper::log!("kidnap-ransom: ransom call, drop {dist}m away (${ransom_payout} + {})", bonus_kind.label());
     Ok(())
 }
 
@@ -1368,36 +1816,26 @@ fn action_accept_begging_or_release(g: &Game<'_>, state: &Rc<RefCell<ModState>>)
 
     if let Some(mut cap) = st.captive.take() {
         clear_captive_blips(g, &mut cap);
-        let was_alive = !matches!(cap.mode, CaptiveMode::Dead)
-            && g.ped_from_handle(cap.handle)
-                .is_some_and(|p| is_ped_living(&p));
-
-        if let Some(ped) = g.ped_from_handle(cap.handle) {
-            if is_ped_living(&ped) {
-                if let Ok(Some(veh)) = ped.vehicle() {
-                    let _ = ped.leave_vehicle(&veh);
-                }
-                let _ = ped.clear_tasks();
-                let _ = ped.flee_from(&me.entity());
-            }
+        let ped = g.ped_from_handle(cap.handle).filter(is_ped_living);
+        let was_alive = !matches!(cap.mode, CaptiveMode::Dead) && ped.is_some();
+        if let Some(ped) = ped {
+            let_captive_go(g, &ped, true);
         }
-
         if let Some(mut ho) = st.handoff.take() {
             cleanup_handoff(g, &mut ho, false);
         }
-
         if was_alive {
             let payout = cap.profile.beg_offer;
             let _ = me.give_cash(payout);
             st.total_earned = st.total_earned.saturating_add(payout as u64);
             let msg = format!(
-                "Accepted begging offer (${} in cash & valuables) and released {}.",
+                "Took their ${} in cash & valuables and let the {} go.",
                 payout,
                 cap.profile.archetype.label()
             );
             let _ = g.subtitle(&msg, 4500);
         } else {
-            let _ = g.notify("Cleared dead captive & active handoff.");
+            let _ = g.notify("Cleared the lost captive and the handoff.");
         }
         return Ok(());
     }
@@ -1412,7 +1850,7 @@ fn action_accept_begging_or_release(g: &Game<'_>, state: &Rc<RefCell<ModState>>)
         return g.notify("Cancelled backseat ambush.");
     }
 
-    g.notify("No active captive or handoff to release.")
+    g.notify("No captive or handoff to release.")
 }
 
 // -------------------------------------------------------------------------------------------------
@@ -1429,85 +1867,98 @@ fn on_tick(g: &Game<'_>, state: &Rc<RefCell<ModState>>) -> Result<Flow> {
     let now = g.now_ms();
     state.borrow_mut().last_player_pos = me_pos;
 
-    tick_captive(g, &me, me_pos, now, state);
+    if let Some(h) = tick_captive(g, &me, me_pos, now, state) {
+        // The captive followed the player out of the car: held at gunpoint again.
+        if let Some(ped) = g.ped_from_handle(h) {
+            start_grab(g, state, &me, &ped);
+            let key = state.borrow().keys.0.clone();
+            let _ = g.subtitle(
+                &format!("You pulled your captive out with you. Get back in (or press {key} at a car) to put them in the back."),
+                4500,
+            );
+        }
+    }
     tick_backseat(g, &me, me_pos, now, state);
     tick_handoff(g, &me, me_pos, now, state);
 
     Ok(Flow::Continue)
 }
 
+/// Returns the captive's handle when they are to be held at gunpoint again (they got out of the
+/// car with the player).
 fn tick_captive(
     g: &Game<'_>,
     me: &viper::Player<'_>,
     me_pos: Vec3,
     now: u64,
     state: &Rc<RefCell<ModState>>,
-) {
+) -> Option<ScriptHandle> {
     let mut st = state.borrow_mut();
-    let Some(cap) = st.captive.as_mut() else {
-        return;
-    };
+    let key = st.keys.0.clone();
+    let cap = st.captive.as_mut()?;
     if matches!(cap.mode, CaptiveMode::Dead) {
-        return;
+        return None;
     }
 
     let Some(ped) = g.ped_from_handle(cap.handle) else {
         cap.mode = CaptiveMode::Dead;
         clear_captive_blips(g, cap);
         let _ = g.subtitle("Your captive is gone! A ransom handoff will now be a double-cross.", 4000);
-        return;
+        return None;
     };
     if !is_ped_living(&ped) {
         cap.mode = CaptiveMode::Dead;
         clear_captive_blips(g, cap);
         let _ = g.subtitle("Your captive died! Showing up to the drop will trigger an ambush.", 4500);
-        return;
+        return None;
     }
 
     match &mut cap.mode {
-        CaptiveMode::InTransit {
-            assigned_vehicle,
-            assigned_seat,
-            last_task_ms,
-        } => {
-            let player_veh = me.vehicle().ok().flatten();
-            let cap_veh = ped.vehicle().ok().flatten();
-
-            if let Some(pveh) = player_veh {
-                let pveh_h = pveh.handle().ok();
-                let in_same_car = cap_veh
-                    .as_ref()
-                    .and_then(|v| v.handle().ok())
-                    .is_some_and(|h| Some(h) == pveh_h);
-
-                if !in_same_car && now.saturating_sub(*last_task_ms) >= 1_500 {
-                    *last_task_ms = now;
-                    if let Some(seat) = find_free_passenger_seat(&pveh) {
-                        *assigned_vehicle = pveh_h;
-                        *assigned_seat = Some(seat);
-                        let dist = ped
-                            .position()
-                            .ok()
-                            .map(|p| p.distance(me_pos))
-                            .unwrap_or(99.0);
-                        if dist <= 10.0 {
-                            let _ = ped.put_in_vehicle(&pveh, seat);
-                        } else {
-                            let _ = ped.enter_vehicle(&pveh, seat, Gait::Sprint, Some(8_000));
-                        }
+        // The every-frame grab loop handles it.
+        CaptiveMode::Grabbed { .. } => {}
+        CaptiveMode::Seated { vehicle } => match ped.vehicle().ok().flatten() {
+            // Still in a car (the same one, or moved seats): leave them be. Never warped.
+            Some(v) => {
+                if let Ok(h) = v.handle() {
+                    *vehicle = h;
+                }
+                // Moved over to the wheel with the player gone (not just stepping out next to the
+                // car, when they follow them out): back to a back seat.
+                let player_inside = me.vehicle().ok().flatten().is_some_and(|pv| pv.address() == v.address());
+                let player_near = ped.position().map(|p| p.distance(me_pos)).unwrap_or(999.0) <= FOLLOW_OUT_RANGE_M;
+                if !player_inside && !player_near && sits_in(&v, Seat::Driver, &ped) {
+                    if let Some(seat) = back_seat(&v) {
+                        let _ = ped.put_in_vehicle(&v, seat);
+                        viper::log!("kidnap-ransom: captive had moved to the wheel; back to seat {}", seat.script_index());
                     }
                 }
-            } else if cap_veh.is_none() && now.saturating_sub(*last_task_ms) >= 3_000 {
-                // Player is on foot and captive is on foot — keep them following closely.
-                let dist = ped
-                    .position()
-                    .ok()
-                    .map(|p| p.distance(me_pos))
-                    .unwrap_or(0.0);
-                if dist > 4.5 && dist < 60.0 {
-                    *last_task_ms = now;
-                    let _ = ped.follow(&me.entity(), Vec3::new(0.0, -1.6, 0.0), Gait::Run, Some(60_000));
-                }
+            }
+            // Out of the car next to the player on foot: they came out with the player.
+            None if me.vehicle().ok().flatten().is_none()
+                && ped.position().map(|p| p.distance(me_pos)).unwrap_or(999.0) <= FOLLOW_OUT_RANGE_M =>
+            {
+                cap.mode = CaptiveMode::Grabbed { last_task_ms: now };
+                viper::log!("kidnap-ransom: captive came out of the car with the player; held again");
+                return Some(cap.handle);
+            }
+            // Out of the car on their own: they make a run for it (no warping back in).
+            None => {
+                let _ = ped.flee_from(&me.entity());
+                cap.mode = CaptiveMode::Escaped { since_ms: now };
+                let _ = g.subtitle(
+                    &format!("Your captive got out and is running! Catch them: press {key} next to them."),
+                    4500,
+                );
+                viper::log!("kidnap-ransom: seated captive left the car");
+            }
+        },
+        CaptiveMode::Escaped { since_ms } => {
+            let dist = ped.position().map(|p| p.distance(me_pos)).unwrap_or(999.0);
+            if dist > ESCAPE_LOST_DIST_M || now.saturating_sub(*since_ms) > ESCAPE_LOST_MS {
+                let _ = ped.set_can_ragdoll(true);
+                cap.mode = CaptiveMode::Dead;
+                clear_captive_blips(g, cap);
+                let _ = g.subtitle("Your captive got away.", 4000);
             }
         }
         CaptiveMode::HeldAtSafehouse {
@@ -1557,6 +2008,7 @@ fn tick_captive(
         }
         CaptiveMode::Dead => {}
     }
+    None
 }
 
 fn tick_backseat(
@@ -1577,6 +2029,7 @@ fn tick_backseat(
             seat,
             started_ms,
             mut lured_driver,
+            mut lured_ms,
             mut spawned_driver,
         } => {
             let Some(veh) = g.vehicle_from_handle(vehicle) else {
@@ -1584,46 +2037,50 @@ fn tick_backseat(
                 cleanup_backseat(g, &mut st.backseat, true);
                 return;
             };
-            // Cancel if player exited the vehicle.
-            let player_in_veh = me
-                .vehicle()
-                .ok()
-                .flatten()
-                .and_then(|v| v.handle().ok())
-                == Some(vehicle);
-            if !player_in_veh {
+            if !keep_player_in_seat(me, &veh, seat) {
                 let mut st = state.borrow_mut();
                 cleanup_backseat(g, &mut st.backseat, true);
+                let _ = g.notify("Left the car: backseat ambush ended.");
                 return;
             }
 
-            // Check if a driver has gotten into the driver's seat!
+            // Someone took the wheel: gun to their head, drive.
             if let Ok(Some(drv)) = veh.driver() {
-                if let Ok(drv_h) = drv.handle() {
-                    let dest = resolve_backseat_destination(g, me_pos, me.heading().unwrap_or(0.0));
-                    let _ = drv.drive_to(
-                        &veh,
-                        dest,
-                        BACKSEAT_DRIVE_SPEED_MPS,
-                        DrivingStyle::NORMAL,
-                        BACKSEAT_ARRIVAL_RADIUS_M,
-                    );
-                    state.borrow_mut().backseat = Some(BackseatPhase::HoldingDriver {
-                        vehicle,
-                        driver: drv_h,
-                        spawned_driver,
-                        dest,
-                        last_drive_cmd_ms: now,
-                    });
-                    let _ = g.subtitle(
-                        "Driver is in! Holding at gunpoint — driving to your waypoint!",
-                        4500,
-                    );
-                    return;
+                if drv.address() != me.address() {
+                    if let Ok(drv_h) = drv.handle() {
+                        let dest = resolve_backseat_destination(g, me_pos, me.heading().unwrap_or(0.0));
+                        let leg_end = order_drive_leg(g, &drv, &veh, me_pos, dest);
+                        state.borrow_mut().backseat = Some(BackseatPhase::HoldingDriver {
+                            vehicle,
+                            seat,
+                            driver: drv_h,
+                            spawned_driver,
+                            dest,
+                            leg_end,
+                            last_drive_cmd_ms: now,
+                            arrived: false,
+                        });
+                        let _ = g.subtitle("Gun to the driver's head: \"Drive!\" Heading to your waypoint.", 4500);
+                        return;
+                    }
                 }
             }
 
-            // After 4s with no driver, lure nearest ambient human ped (or spawn one nearby) to drive.
+            // The lured owner didn't make it in: they get in now.
+            if let Some(dh) = lured_driver {
+                if now.saturating_sub(lured_ms) >= BACKSEAT_LURE_TIMEOUT_MS {
+                    if let Some(drv) = g.ped_from_handle(dh).filter(is_ped_living) {
+                        if veh.is_seat_free(Seat::Driver).unwrap_or(false) {
+                            let _ = drv.clear_tasks();
+                            let _ = drv.put_in_vehicle(&veh, Seat::Driver);
+                        }
+                    } else {
+                        lured_driver = None;
+                    }
+                }
+            }
+
+            // After 4s with no driver, lure the nearest ambient human ped (or spawn one) to drive.
             if lured_driver.is_none() && now.saturating_sub(started_ms) >= BACKSEAT_LURE_DELAY_MS {
                 let me_h = me.handle().ok();
                 let sec_h = secondary_player_ped_handle(g);
@@ -1653,9 +2110,8 @@ fn tick_backseat(
                     let _ = drv.clear_tasks();
                     let _ = drv.enter_vehicle(&veh, Seat::Driver, Gait::Walk, Some(15_000));
                     lured_driver = drv.handle().ok();
-                    let _ = g.subtitle("An NPC is walking up to the car... Stay down!", 3500);
+                    let _ = g.subtitle("Someone is walking up to the car... Stay down!", 3500);
                 } else {
-                    // Spawn a verified human driver 12m away and have them walk to the car.
                     let model = pick_human_spawn_model(g, veh_pos, 0);
                     let spawn_pos = Vec3::new(
                         veh_pos.x + 10.0,
@@ -1666,80 +2122,98 @@ fn tick_backseat(
                         let _ = drv.enter_vehicle(&veh, Seat::Driver, Gait::Walk, Some(15_000));
                         lured_driver = drv.handle().ok();
                         spawned_driver = true;
-                        let _ = g.subtitle("The car owner is approaching... Stay hidden!", 3500);
+                        let _ = g.subtitle("The car owner is coming... Stay hidden!", 3500);
                     }
                 }
-
-                state.borrow_mut().backseat = Some(BackseatPhase::Hiding {
-                    vehicle,
-                    seat,
-                    started_ms,
-                    lured_driver,
-                    spawned_driver,
-                });
+                lured_ms = now;
             }
+
+            state.borrow_mut().backseat = Some(BackseatPhase::Hiding {
+                vehicle,
+                seat,
+                started_ms,
+                lured_driver,
+                lured_ms,
+                spawned_driver,
+            });
         }
         BackseatPhase::HoldingDriver {
             vehicle,
+            seat,
             driver,
             spawned_driver,
             dest,
+            leg_end,
             last_drive_cmd_ms,
+            arrived,
         } => {
             let Some(veh) = g.vehicle_from_handle(vehicle) else {
                 let mut st = state.borrow_mut();
                 cleanup_backseat(g, &mut st.backseat, true);
                 return;
             };
-            let player_in_veh = me
-                .vehicle()
-                .ok()
-                .flatten()
-                .and_then(|v| v.handle().ok())
-                == Some(vehicle);
-            if !player_in_veh {
+            if !keep_player_in_seat(me, &veh, seat) {
                 let mut st = state.borrow_mut();
                 cleanup_backseat(g, &mut st.backseat, false);
-                let _ = g.notify("Left vehicle — backseat ambush ended.");
+                let _ = g.notify("Left the car: backseat ambush ended.");
                 return;
             }
-
             let Some(drv) = g.ped_from_handle(driver) else {
                 let mut st = state.borrow_mut();
                 cleanup_backseat(g, &mut st.backseat, true);
                 return;
             };
             if !is_ped_living(&drv) {
-                let mut st = state.borrow_mut();
-                st.backseat = None;
+                state.borrow_mut().backseat = None;
                 let _ = g.notify("Driver died — backseat ambush ended.");
+                return;
+            }
+            if arrived {
                 return;
             }
 
             if me_pos.distance(dest) <= BACKSEAT_ARRIVAL_RADIUS_M {
                 let _ = drv.clear_tasks();
                 let mut st = state.borrow_mut();
-                st.backseat = None;
-                let msg = format!("Arrived at waypoint! Exit or press {} to kidnap the driver.", st.keys.0);
-                let _ = g.subtitle(&msg, 4500);
-                return;
-            }
-
-            // Re-assert drive task periodically in case traffic startled the driver.
-            if now.saturating_sub(last_drive_cmd_ms) >= 5_000 {
-                let _ = drv.drive_to(
-                    &veh,
-                    dest,
-                    BACKSEAT_DRIVE_SPEED_MPS,
-                    DrivingStyle::NORMAL,
-                    BACKSEAT_ARRIVAL_RADIUS_M,
-                );
-                state.borrow_mut().backseat = Some(BackseatPhase::HoldingDriver {
+                st.backseat = Some(BackseatPhase::HoldingDriver {
                     vehicle,
+                    seat,
                     driver,
                     spawned_driver,
                     dest,
+                    leg_end,
+                    last_drive_cmd_ms,
+                    arrived: true,
+                });
+                let msg = format!(
+                    "Arrived! {}: take the driver hostage, {}: new waypoint, or get out.",
+                    st.keys.0, st.keys.1
+                );
+                let _ = g.subtitle(&msg, 5000);
+                return;
+            }
+
+            // Next leg when this one is nearly done, and re-order now and then (traffic).
+            // The drive task restarts when given again, so only on a new leg, or when the car has
+            // been standing for a while (traffic, a dropped task).
+            let leg_done = me_pos.distance(leg_end) <= DRIVE_LEG_REORDER_M && leg_end != dest;
+            let moving = veh.speed().unwrap_or(0.0) > 1.0;
+            if moving {
+                if let Some(BackseatPhase::HoldingDriver { last_drive_cmd_ms, .. }) = state.borrow_mut().backseat.as_mut() {
+                    *last_drive_cmd_ms = now;
+                }
+            }
+            if leg_done || (!moving && now.saturating_sub(last_drive_cmd_ms) >= DRIVE_STALL_MS) {
+                let leg_end = order_drive_leg(g, &drv, &veh, me_pos, dest);
+                state.borrow_mut().backseat = Some(BackseatPhase::HoldingDriver {
+                    vehicle,
+                    seat,
+                    driver,
+                    spawned_driver,
+                    dest,
+                    leg_end,
                     last_drive_cmd_ms: now,
+                    arrived: false,
                 });
             }
         }
@@ -1816,15 +2290,11 @@ fn tick_handoff(
                         *total_ransoms_collected = total_ransoms_collected.saturating_add(1);
                         *total_earned = total_earned.saturating_add(total as u64);
 
-                        // Release captive cleanly!
+                        // Hand the captive over: out of the car, they walk off.
                         if let Some(mut cap) = captive.take() {
                             clear_captive_blips(g, &mut cap);
                             if let Some(p) = g.ped_from_handle(cap.handle) {
-                                if let Ok(Some(veh)) = p.vehicle() {
-                                    let _ = p.leave_vehicle(&veh);
-                                }
-                                let _ = p.clear_tasks();
-                                let _ = p.wander();
+                                let_captive_go(g, &p, false);
                             }
                         }
                         if let Some(b) = ho.drop_blip.take() {
@@ -1864,7 +2334,7 @@ fn tick_handoff(
                         }
                         let msg = match outcome {
                             HandoffOutcome::DoubleCrossAmbushCaptiveDead => {
-                                "They found out the captive is dead! Clear the ambush crew to take the ransom stash!"
+                                "They found out the captive is gone! Clear the ambush crew to take the ransom stash!"
                             }
                             HandoffOutcome::DoubleCrossAmbushNoCaptive => {
                                 "No hostage! They know it's a double-cross — take them out to loot the ransom!"
@@ -1889,7 +2359,6 @@ fn tick_handoff(
             }
         }
         HandoffPhase::AmbushActive => {
-            // Check how many crew members remain alive.
             let mut alive_count = 0usize;
             for &h in &ho.crew {
                 if let Some(p) = g.ped_from_handle(h) {
@@ -1913,14 +2382,10 @@ fn tick_handoff(
                 let _ = g.big_message("AMBUSH CLEARED", &sub, 5.0);
                 viper::log!("kidnap-ransom: {}", sub);
 
-                // Clean up dead/finished captive.
                 if let Some(mut cap) = captive.take() {
                     clear_captive_blips(g, &mut cap);
                     if let Some(p) = g.ped_from_handle(cap.handle) {
-                        if is_ped_living(&p) {
-                            let _ = p.clear_tasks();
-                            let _ = p.flee_from(&me.entity());
-                        }
+                        let_captive_go(g, &p, true);
                     }
                 }
                 let _ = g.clear_waypoint();
@@ -1945,8 +2410,7 @@ fn spawn_handoff_crew(g: &Game<'_>, ho: &mut HandoffMission) {
     let total_members = 1 + ho.archetype.handoff_guard_count();
     let offsets: [(f32, f32); 4] = [(0.0, 0.0), (2.4, -1.2), (-2.4, -1.2), (0.0, -2.6)];
 
-    for i in 0..total_members.min(offsets.len()) {
-        let (ox, oy) = offsets[i];
+    for (i, &(ox, oy)) in offsets.iter().enumerate().take(total_members) {
         let x = ho.drop_pos.x + ox;
         let y = ho.drop_pos.y + oy;
         let z = resolve_ground_z(g, x, y, ho.drop_pos.z);
@@ -1964,7 +2428,126 @@ fn spawn_handoff_crew(g: &Game<'_>, ho: &mut HandoffMission) {
 }
 
 // -------------------------------------------------------------------------------------------------
-// Standardized Mod Menu (`Kidnap & Ransom v0.1.0`)
+// Test hook
+// -------------------------------------------------------------------------------------------------
+
+/// One line about where things stand, for the log (test hook `dump`).
+fn dump_state(g: &Game<'_>, state: &Rc<RefCell<ModState>>) {
+    let st = state.borrow();
+    let me = g.player().ok();
+    let me_veh = me.as_ref().and_then(|m| m.vehicle().ok().flatten());
+    let me_seat = match (&me, &me_veh) {
+        (Some(m), Some(v)) => {
+            let seats = v.passenger_seats().unwrap_or(0).min(14) as u8;
+            core::iter::once(Seat::Driver)
+                .chain((0..seats).map(Seat::Passenger))
+                .find(|s| sits_in(v, *s, m))
+                .map_or(-9, |s| s.script_index())
+        }
+        _ => -9,
+    };
+    let cap = st.captive.as_ref().map(|c| {
+        let ped = g.ped_from_handle(c.handle);
+        let veh = ped.as_ref().and_then(|p| p.vehicle().ok().flatten());
+        let seat = match (&ped, &veh) {
+            (Some(p), Some(v)) => {
+                let seats = v.passenger_seats().unwrap_or(0).min(14) as u8;
+                core::iter::once(Seat::Driver)
+                    .chain((0..seats).map(Seat::Passenger))
+                    .find(|s| sits_in(v, *s, p))
+                    .map_or(-9, |s| s.script_index())
+            }
+            _ => -9,
+        };
+        let same_car = matches!((&veh, &me_veh), (Some(a), Some(b)) if a.address() == b.address());
+        let dist = match (&ped, &me) {
+            (Some(p), Some(m)) => match (p.position(), m.position()) {
+                (Ok(a), Ok(b)) => a.distance(b),
+                _ => -1.0,
+            },
+            _ => -1.0,
+        };
+        format!(
+            "mode={:?} alive={} in_car={} seat={} same_car_as_player={} dist={:.1}",
+            c.mode,
+            ped.as_ref().is_some_and(is_ped_living),
+            veh.is_some(),
+            seat,
+            same_car,
+            dist
+        )
+    });
+    viper::log!(
+        "kidnap-ransom: dump step={:?} player_in_car={} player_seat={} captive=[{}] backseat={:?} handoff={:?}",
+        kidnap_step(&st),
+        me_veh.is_some(),
+        me_seat,
+        cap.unwrap_or_default(),
+        st.backseat,
+        st.handoff.as_ref().map(|h| (h.phase, h.drop_pos))
+    );
+}
+
+/// Off-by-default test hook (`[mod] quick_test_input = true`): each tick reads and deletes
+/// `mods\viper_kidnap_ransom.quicktest` and runs its lines through the same functions the keys and
+/// the menu call: `kidnap`, `backseat`, `ransom`, `hold`, `release`, `dump`, `doors`, `wp <x> <y>`.
+#[cfg(not(test))]
+fn run_quick_test(g: &Game<'_>, state: &Rc<RefCell<ModState>>) {
+    let dir = sys::exe_dir();
+    if dir.is_empty() {
+        return;
+    }
+    let path = sys::WidePath::join(&[&dir], "mods\\viper_kidnap_ransom.quicktest");
+    let Some(bytes) = sys::read_file(&path, 4096) else { return };
+    let _ = sys::delete_file(&path);
+    let text = String::from_utf8_lossy(&bytes).into_owned();
+    for line in text.lines().map(str::trim).filter(|l| !l.is_empty()) {
+        viper::log!("kidnap-ransom: quicktest {line}");
+        let mut w = line.split_whitespace();
+        let r = match (w.next(), w.next(), w.next()) {
+            (Some("kidnap"), _, _) => action_kidnap_key(g, state),
+            (Some("backseat"), _, _) => action_backseat_ambush(g, state),
+            (Some("ransom"), _, _) => action_demand_ransom(g, state),
+            (Some("hold"), _, _) => action_hold_at_safehouse(g, state),
+            (Some("release"), _, _) => action_accept_begging_or_release(g, state),
+            (Some("dump"), _, _) => {
+                dump_state(g, state);
+                Ok(())
+            }
+            (Some("doors"), _, _) => {
+                let at = g.player().and_then(|p| p.position()).unwrap_or_default();
+                for v in g.vehicles() {
+                    let Ok(p) = v.position() else { continue };
+                    if p.distance(at) <= 60.0 {
+                        viper::log!(
+                            "kidnap-ransom: car {:#x} model {:#x} doors={:?} passenger_seats={:?} back_seat={:?}",
+                            v.address(),
+                            v.model().map(|m| m.hash()).unwrap_or(0),
+                            v.door_count(),
+                            v.passenger_seats(),
+                            back_seat(&v)
+                        );
+                    }
+                }
+                Ok(())
+            }
+            (Some("wp"), Some(x), Some(y)) => match (x.parse::<f32>(), y.parse::<f32>()) {
+                (Ok(x), Ok(y)) => g.set_waypoint(Vec3::new(x, y, 0.0)),
+                _ => Ok(()),
+            },
+            _ => {
+                viper::log!("kidnap-ransom: quicktest: unknown line");
+                Ok(())
+            }
+        };
+        if let Err(e) = r {
+            viper::log!("kidnap-ransom: quicktest {line}: {e:?}");
+        }
+    }
+}
+
+// -------------------------------------------------------------------------------------------------
+// Mod Menu
 // -------------------------------------------------------------------------------------------------
 
 struct KidnapMenu {
@@ -1986,24 +2569,21 @@ impl KidnapMenu {
             match ho.phase {
                 HandoffPhase::EnRoute | HandoffPhase::CrewSpawned => {
                     let dist = st.last_player_pos.distance(ho.drop_pos) as u32;
-                    format!("Status: Handoff En Route ({}m)", dist)
+                    format!("Ransom Drop: {}m (${})", dist, ho.ransom_payout)
                 }
                 HandoffPhase::AmbushActive => format!(
-                    "Status: Ambush Active (${} + {})",
+                    "Ambush! (${} + {})",
                     ho.ransom_payout,
                     ho.bonus_kind.label()
                 ),
-                HandoffPhase::PeacefulComplete { .. } => {
-                    String::from("Status: Ransom Collected!")
-                }
+                HandoffPhase::PeacefulComplete { .. } => String::from("Ransom Collected!"),
             }
         } else if let Some(cap) = &st.captive {
+            let who = cap.profile.archetype.label();
             match cap.mode {
-                CaptiveMode::InTransit { .. } => format!(
-                    "Captive: {} (${})",
-                    cap.profile.archetype.label(),
-                    cap.current_ransom
-                ),
+                CaptiveMode::Grabbed { .. } => format!("Grabbed: {} (${})", who, cap.current_ransom),
+                CaptiveMode::Seated { .. } => format!("In the Car: {} (${})", who, cap.current_ransom),
+                CaptiveMode::Escaped { .. } => format!("Escaping: {}", who),
                 CaptiveMode::HeldAtSafehouse {
                     last_warn_heat,
                     last_stars_triggered,
@@ -2016,48 +2596,45 @@ impl KidnapMenu {
                     } else {
                         String::from("Growing")
                     };
-                    format!(
-                        "Holding: {} (${} | {})",
-                        cap.profile.archetype.label(),
-                        cap.current_ransom,
-                        heat_tag
-                    )
+                    format!("Holding: {} (${} | {})", who, cap.current_ransom, heat_tag)
                 }
-                CaptiveMode::Dead => format!(
-                    "Captive Dead: {} (Double-Cross Risk)",
-                    cap.profile.archetype.label()
-                ),
+                CaptiveMode::Dead => format!("Captive Gone: {}", who),
             }
         } else if let Some(bs) = st.backseat {
             match bs {
-                BackseatPhase::Hiding { .. } => String::from("Status: Backseat Ambush (Hiding)"),
-                BackseatPhase::HoldingDriver { .. } => {
-                    String::from("Status: Backseat Ambush (Holding Driver)")
-                }
+                BackseatPhase::Hiding { .. } => String::from("Backseat: Hiding"),
+                BackseatPhase::HoldingDriver { arrived: false, .. } => String::from("Backseat: Driver at Gunpoint"),
+                BackseatPhase::HoldingDriver { arrived: true, .. } => String::from("Backseat: Arrived"),
             }
         } else {
             format!(
-                "Status: No Captive (Collected: {} | ${})",
+                "No Captive (Collected: {} | ${})",
                 st.total_ransoms_collected, st.total_earned
             )
         };
 
         let hold_label = match &st.captive {
-            Some(cap) if matches!(cap.mode, CaptiveMode::HeldAtSafehouse { .. }) => {
-                "Pick Up Captive from Safehouse"
-            }
-            _ => "Hold Captive at Safehouse",
+            Some(cap) if matches!(cap.mode, CaptiveMode::HeldAtSafehouse { .. }) => "Take Captive from Safehouse",
+            _ => "Hold Captive Here (Safehouse)",
         };
 
         vec![
-            Row::action(status_label),
-            Row::action(format!("Threaten & Kidnap Nearby NPC ({})", st.keys.0)),
-            Row::action(format!("Backseat Ambush ({})", st.keys.1)),
-            Row::action("Demand Ransom (Start Handoff)"),
-            Row::action(hold_label),
-            Row::action("Accept Begging / Release Captive"),
-            Row::toggle("Crowd Witness Heat", st.config.crowd_witness_heat),
-            Row::action("Ambush Risk").detail(st.config.ambush_risk.label()),
+            Row::action(status_label).description(next_step_hint(&st)),
+            Row::action(format!("{} ({})", kidnap_step(&st).label(), st.keys.0))
+                .description("One key for the whole job: grab someone at gunpoint, shove them into a car, then call for the ransom."),
+            Row::action(format!("Backseat Ambush ({})", st.keys.1))
+                .description("Next to a parked 4-door car: hide in the back seat. The owner drives you to your waypoint at gunpoint."),
+            Row::action("Call for Ransom (Drop-off Point)")
+                .description("The family names a drop-off point: yellow marker and GPS. Your map waypoint is used if it is 60m+ away."),
+            Row::action(hold_label)
+                .description("Keep the captive where you stand: the ransom grows each minute, and so does police heat."),
+            Row::action("Accept Begging / Release Captive")
+                .description("Take their pocket cash and let them go, or cancel the handoff / backseat ambush."),
+            Row::toggle("Crowd Witness Heat", st.config.crowd_witness_heat)
+                .description("Witnesses run, and three or more call the cops (1 star)."),
+            Row::action("Ambush Risk")
+                .detail(st.config.ambush_risk.label())
+                .description("How often the ransom drop turns into a shootout."),
         ]
     }
 }
@@ -2066,11 +2643,7 @@ impl MenuHandler for KidnapMenu {
     fn open(&mut self, g: &Game<'_>) -> Result<Page> {
         load_config(g, &self.state);
         self.last_refresh_ms = g.now_ms();
-        Ok(Page::new(
-            PAGE_MAIN,
-            format!("Kidnap & Ransom v{MOD_VERSION}"),
-            self.build_rows(),
-        ))
+        Ok(Page::new(PAGE_MAIN, String::from("Kidnap & Ransom"), self.build_rows()))
     }
 
     fn event(&mut self, g: &Game<'_>, m: &mut Menu, event: Event) -> Result<()> {
@@ -2085,7 +2658,7 @@ impl MenuHandler for KidnapMenu {
         match row {
             ROW_STATUS => {}
             ROW_KIDNAP => {
-                action_kidnap_npc(g, &self.state)?;
+                action_kidnap_key(g, &self.state)?;
             }
             ROW_BACKSEAT => {
                 action_backseat_ambush(g, &self.state)?;
@@ -2142,6 +2715,7 @@ impl MenuHandler for KidnapMenu {
 #[cfg(not(test))]
 fn register(m: &mut Mod) {
     let state = Rc::new(RefCell::new(ModState::default()));
+    let quick_test = m.setting_bool("quick_test_input").unwrap_or(false);
 
     m.mod_menu(KidnapMenu::new(Rc::clone(&state)));
 
@@ -2157,7 +2731,7 @@ fn register(m: &mut Mod) {
     {
         let st = Rc::clone(&state);
         hotkeys::action_now(m, keys.as_ref(), "kidnap_npc", Chord::new(Key::D5), move |g| {
-            action_kidnap_npc(g, &st)
+            action_kidnap_key(g, &st)
         });
     }
 
@@ -2174,7 +2748,12 @@ fn register(m: &mut Mod) {
             ensure_launcher_keybindings_seeded();
             load_config(g, &st);
             let tick_st = Rc::clone(&st);
-            let id = g.every(TICK_INTERVAL_MS, move |g| on_tick(g, &tick_st));
+            let id = g.every(TICK_INTERVAL_MS, move |g| {
+                if quick_test {
+                    run_quick_test(g, &tick_st);
+                }
+                on_tick(g, &tick_st)
+            });
             st.borrow_mut().tick_task = Some(id);
             viper::log!("kidnap-ransom v{MOD_VERSION} started");
             Ok(())
@@ -2392,5 +2971,52 @@ mod tests {
         assert_eq!(cfg2.get("keys.kidnap_npc"), Some("Ctrl+K"));
         assert_eq!(cfg2.get("keys.backseat_ambush"), Some(DEFAULT_KEY_BACKSEAT_AMBUSH));
         assert_eq!(cfg2.get("mod.custom"), Some("yes"));
+    }
+
+    #[test]
+    fn captive_goes_in_the_back_and_front_only_with_a_driver() {
+        // Sedan (3 passenger seats), all free, nobody at the wheel: rear-left.
+        assert_eq!(pick_captive_seat(3, |_| true, false), Some(1));
+        // Rear-left taken: rear-right.
+        assert_eq!(pick_captive_seat(3, |i| i != 1, false), Some(2));
+        // Both rear seats taken, wheel empty: never the front seat (the game would move them to the wheel).
+        assert_eq!(pick_captive_seat(3, |i| i == 0, false), None);
+        // ...but with someone driving, the front seat is fine.
+        assert_eq!(pick_captive_seat(3, |i| i == 0, true), Some(0));
+        // Two-seater: only with a driver.
+        assert_eq!(pick_captive_seat(1, |_| true, false), None);
+        assert_eq!(pick_captive_seat(1, |_| true, true), Some(0));
+        assert_eq!(pick_captive_seat(0, |_| true, true), None);
+    }
+
+    #[test]
+    fn backseat_ambush_never_uses_the_front_seat() {
+        assert_eq!(pick_back_seat(3, |_| true), Some(1));
+        assert_eq!(pick_back_seat(3, |i| i == 2), Some(2));
+        assert_eq!(pick_back_seat(3, |i| i == 0), None);
+        // Two-door car: no back seat at all.
+        assert_eq!(pick_back_seat(1, |_| true), None);
+    }
+
+    #[test]
+    fn long_drives_go_in_legs() {
+        let from = Vec3::new(0.0, 0.0, 0.0);
+        // Close destination: straight there.
+        assert_eq!(next_leg_xy(from, Vec3::new(100.0, 50.0, 0.0)), (100.0, 50.0));
+        // Far destination: 150m along the line.
+        let (x, y) = next_leg_xy(from, Vec3::new(900.0, 0.0, 0.0));
+        assert!((x - DRIVE_LEG_M).abs() < 0.5 && y.abs() < 0.01, "{x} {y}");
+        let (x, y) = next_leg_xy(from, Vec3::new(0.0, -600.0, 0.0));
+        assert!(x.abs() < 0.01 && (y + DRIVE_LEG_M).abs() < 0.5, "{x} {y}");
+    }
+
+    #[test]
+    fn held_captive_is_ahead_of_the_player() {
+        // Heading 0 = north (+y).
+        let p = ahead_of(Vec3::new(10.0, 10.0, 5.0), 0.0, 1.0);
+        assert!((p.x - 10.0).abs() < 0.01 && (p.y - 11.0).abs() < 0.01 && p.z == 5.0);
+        // Heading +90 degrees = west (-x).
+        let p = ahead_of(Vec3::ZERO, core::f32::consts::FRAC_PI_2, 2.0);
+        assert!((p.x + 2.0).abs() < 0.02 && p.y.abs() < 0.02, "{p:?}");
     }
 }

@@ -1,5 +1,30 @@
 # Changelog
 
+## v0.2.0
+
+- **Fix: captives stay in the car.** A kidnapped NPC no longer jumps out and gets teleported
+  back in over and over. They still felt threatened by you (the grab at gunpoint), so as soon as
+  you got in or aimed they climbed out, and the mod warped them back every second and a half. Now
+  a captive is on your side of things while they ride with you: they sit still in the back while
+  you drive, aim or get in and out. Nothing warps them back any more; if one ever does get away,
+  they run and you catch them again (5 next to them).
+- **Fix: kidnapping is a real grab.** No more NPCs walking willingly into your car from anywhere.
+  Draw a gun and press 5 right next to someone (2.5 m): you hold them in front of you. Walk them
+  to a car and press 5 (they go in the back and you take the wheel), or just get in yourself.
+  With empty hands they pull free and run. When you get out of the car, you take your captive
+  with you; get back in and they go in the back again.
+- **Fix: a clear way to the ransom.** With the captive in the car, press 5 to call the family: a
+  yellow "Ransom Drop" marker appears with GPS, and a big message says how much and how far. 5
+  again shows the drop. The menu's first row always says what to do next, and the kidnap row
+  changes with it (Grab, Shove into Car, Call for Ransom, Show the Drop).
+- **Fix: Backseat Ambush (6) puts you in the back seat.** It used to pick seats the game moves
+  you out of (the front passenger seat, the back of a 2-door), so you ended up at the wheel in an
+  ordinary carjacking and nothing happened after. Now it needs a 4-door car, takes a real back
+  seat and keeps you there. The owner comes back, gets in and drives you to your map waypoint at
+  gunpoint (long trips in legs, so far waypoints work; if the owner can't reach the door they get
+  in anyway after a while). At the waypoint, 5 takes the driver hostage: they move to the back
+  and you get the wheel.
+
 ## v0.1.2
 
 - **Fix: no more crash when the menu opens.** The previous release was built on a VIper menu change (text that shrinks to fit) that made the game crash with a "device removed" error whenever this mod's menu opened. The menu is back to the VIper 0.2.24 one; your keys and settings are kept (VIper 8711262f).
